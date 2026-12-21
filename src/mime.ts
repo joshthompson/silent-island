@@ -8,6 +8,7 @@
  * PSD, an art pixel to its pixel: twice Blip's height, facing left. His white
  * parts get an ink outline, as everything has here, so they show on the sky.
  */
+import { Ragdoll, type Skeleton } from './ragdoll'
 
 /** His parts, bottom layer first, as in mime.psd: '#' ink, 'o' white, each at its top left on the PSD's canvas. */
 const PARTS = {
@@ -447,6 +448,47 @@ const smooth = (t: number) => {
 const hump = (t: number) => Math.sin(Math.PI * Math.max(0, Math.min(1, t)))
 const mix = (a: number, b: number, k: number) => a + (b - a) * k
 
+// --- On uneven ground ------------------------------------------------------------------
+
+/** How high an ankle's lifted off his floor before it takes none of his weight, and goes where it likes. */
+const OFF_GROUND = 12
+
+/**
+ * A pose on uneven ground, `under(x)` how far the ground is below his floor
+ * at x on the PSD's canvas (less than 0, above it): each foot over the
+ * ground under it as far as it was over his floor, and tilted with it, the
+ * more so the more it's down on it; his body sunk to the lower ground of the
+ * feet he's standing on, so neither leg has to stretch; and his legs bent to
+ * fit, each knee the way it was.
+ */
+export function onGround(pose: MimePose, under: (x: number) => number): MimePose {
+	const at = place(pose)
+	const feet = (['L', 'R'] as const).map((side) => {
+		const [thigh, , shoe] = side === 'L' ? LIMBS.legL : LIMBS.legR
+		const ankle = at[shoe]
+		const x = ankle.x - PAD
+		const y = ankle.y - PAD
+		const knee = at[side === 'L' ? 'shinL' : 'shinR'].x
+		return {
+			side,
+			x,
+			y,
+			turn: ankle.a,
+			down: 1 - smooth((ANKLES[side][1] - y) / OFF_GROUND),
+			dy: under(x),
+			slope: (under(x + 4) - under(x - 4)) / 8,
+			out: (knee < (at[thigh].x + ankle.x) / 2 ? -1 : 1) as -1 | 1,
+		}
+	})
+	const standing = feet.filter((f) => f.down > 0)
+	// Flat under both feet: as it is
+	if (feet.every((f) => f.dy === 0 && f.slope === 0)) return pose
+	const sink = standing.length ? Math.max(...standing.map((f) => f.dy * f.down)) : 0
+	const out: MimePose = { ...pose, y: (pose.y ?? 0) + sink, angles: { ...pose.angles } }
+	for (const f of feet) limbTo(out, f.side === 'L' ? LIMBS.legL : LIMBS.legR, f.x, f.y + f.dy, f.out, f.turn + Math.atan(f.slope) * f.down)
+	return out
+}
+
 // --- Folding up low --------------------------------------------------------------------
 
 /** How far his body sinks, all the way low: his face down by his knees. */
@@ -792,6 +834,20 @@ export function holding(k: number, t: number): MimePose {
 	return settle(pose, { L: [ANKLES.L[0] - 34 + 18 * e, ANKLES.L[1]], R: [ANKLES.R[0], ANKLES.R[1]] })
 }
 
+/** Where his front shoulder is, from his feet, in a pose, facing left (as drawn) or right. */
+export function shoulderOf(pose: MimePose, facing: -1 | 1 = -1) {
+	const s = place(pose).upperArmL
+	const x = s.x - (MIME_FEET.x + PAD)
+	return { x: facing === -1 ? x : -x, y: s.y - (MIME_FEET.y + PAD) }
+}
+
+/** Where his hands are, across, from his feet, in a pose, facing left (as drawn) or right: halfway between his wrists, and how far apart they are. */
+export function handsAt(pose: MimePose, facing: -1 | 1 = -1) {
+	const bones = place(pose)
+	const x = (bones.gloveL.x + bones.gloveR.x) / 2 - (MIME_FEET.x + PAD)
+	return { x: facing === -1 ? x : -x, apart: Math.abs(bones.gloveL.x - bones.gloveR.x) }
+}
+
 /** Where the palm of his front hand is, from his feet, in a pose, facing left (as drawn) or right. */
 export function handOf(pose: MimePose, facing: -1 | 1 = -1) {
 	const bones = place(pose)
@@ -838,6 +894,74 @@ export function blendPose(a: MimePose, b: MimePose, k: number): MimePose {
 	const pose: MimePose = { x: mix(a.x ?? 0, b.x ?? 0, e), y: Math.round(mix(a.y ?? 0, b.y ?? 0, e)), angles: { ...a.angles } }
 	blendBones(pose, b, BONE_ORDER, e)
 	return pose
+}
+
+// --- Getting back up ----------------------------------------------------------------------
+
+/** Sat on the floor: how far his body's down; how far out in front his feet go; his hands back behind him, and further, lying; and how far back he leans, sat, and lying flat. */
+const SAT = { down: 64, feet: 56, hands: 30, reach: 40, lean: 0.22, flat: 1.45 }
+
+/**
+ * Sat up on the floor, knocked down, getting his breath back: his legs out
+ * along the floor that way, `side` (-1 left, as drawn, or 1), leaning back
+ * on his hands behind him, shaking his head; `lean` 1, still lying flat on
+ * his back, his legs out the same, 0 sat right up.
+ */
+export function sittingUp(t: number, lean = 0, side: -1 | 1 = -1): MimePose {
+	const shake = Math.sin(t * 0.22) * 0.18 * (1 - lean)
+	const back = mix(SAT.lean, SAT.flat, lean)
+	const pose: MimePose = { y: SAT.down, angles: { body: -side * back, head: side * 0.1 + shake, beret: -shake * 0.6 } }
+	limbTo(pose, LIMBS.legL, ANKLES.L[0] + side * SAT.feet, ANKLES.L[1], side, side * 0.6, 1)
+	limbTo(pose, LIMBS.legR, ANKLES.R[0] + side * (SAT.feet + 6), ANKLES.R[1], side, side * 0.6, 1)
+	const floor = MIME_FEET.y - WRIST_UP
+	const behind = SAT.hands + SAT.reach * lean
+	limbTo(pose, LIMBS.armL, WRISTS.L[0] - side * behind, floor, -side as -1 | 1, side * 0.6)
+	limbTo(pose, LIMBS.armR, WRISTS.R[0] - side * behind, floor, -side as -1 | 1, side * 0.6)
+	return pose
+}
+
+/** How far down the lowest of a pose goes, as it stands, its joints and the ends of its last bones, and how thick it is there. */
+function lowest(pose: MimePose) {
+	const at = place(pose)
+	let low = -Infinity
+	for (const name of BONE_ORDER) {
+		const b = at[name]
+		low = Math.max(low, b.y - PAD + (SKELETON.thick[name] ?? 2))
+		const tip = SKELETON.tips[name]
+		if (!tip) continue
+		const [jx, jy] = BONES[name].joint
+		low = Math.max(low, b.y - PAD + Math.sin(b.a) * (tip[0] - jx) + Math.cos(b.a) * (tip[1] - jy) + (SKELETON.thick[`${name}*`] ?? 2))
+	}
+	return low
+}
+
+/** From one pose on the floor into another: blended, and kept down on the floor all the way, never floating up off it, or through it. */
+function blendOnFloor(a: MimePose, b: MimePose, k: number): MimePose {
+	const pose = blendPose(a, b, k)
+	const sink = mix(lowest(a), lowest(b), k) - lowest(pose)
+	return { ...pose, y: Math.round((pose.y ?? 0) + sink) }
+}
+
+/** Getting up: how far through (0 to 1) he's flat on his back; sat up; sat a moment; up on his feet in a crouch, his hands on the floor; crouched a moment; and then the rest of the way up. */
+const GET_UP = { roll: 0.12, sit: 0.26, sat: 0.42, crouch: 0.64, crouched: 0.74 }
+
+/**
+ * Getting back up, deliberately, from lying however he fell, `k` 0 to 1:
+ * flat on his back, and sitting up, a moment to come round; getting his feet under him, down in
+ * a crouch, his hands on the floor; a moment; and pushing himself up into
+ * `end`.
+ */
+export function gettingUp(lying: MimePose, k: number, t: number, end: MimePose): MimePose {
+	const { roll, sit, sat, crouch, crouched } = GET_UP
+	const low = standing(t, 1)
+	// Flat on his back first, his legs out whichever way they lie, his head the other
+	const side = wrap(lying.angles.body ?? 0) > 0 ? -1 : 1
+	if (k < roll) return blendOnFloor(lying, sittingUp(t, 1, side), smooth(k / roll))
+	if (k < sit) return sittingUp(t, 1 - smooth((k - roll) / (sit - roll)), side)
+	if (k < sat) return sittingUp(t, 0, side)
+	if (k < crouch) return blendOnFloor(sittingUp(t, 0, side), low, smooth((k - sat) / (crouch - sat)))
+	if (k < crouched) return low
+	return blendPose(low, end, smooth((k - crouched) / (1 - crouched)))
 }
 
 // --- Leaping ----------------------------------------------------------------------------
@@ -909,4 +1033,108 @@ export function aimArm(pose: MimePose, x: number, y: number, reach = 1) {
 	pose.angles.gloveL = 0
 	pose.stretch = Math.max(0, Math.hypot(tx - sx, ty - sy) - lengthOf(a, b) - lengthOf(b, c) - PALM) * Math.max(0, Math.min(1, reach))
 	return pose
+}
+
+// --- Tripped, stunned, stepping over ---------------------------------------------------
+
+/** The top of his beret, from his feet, in a pose, facing left (as drawn) or right. */
+export function headTopOf(pose: MimePose, facing: -1 | 1 = -1) {
+	const b = place(pose).beret
+	const x = b.x + Math.sin(b.a) * 8 - (MIME_FEET.x + PAD)
+	return { x: facing === -1 ? x : -x, y: b.y - Math.cos(b.a) * 8 - (MIME_FEET.y + PAD) }
+}
+
+/** His bones for a rag doll: where his beret, hands and feet end; how thick he is; and how far his neck, knees and elbows fold. */
+const SKELETON: Skeleton<BoneName> = {
+	bones: BONES,
+	tips: { beret: [23.5, 1], gloveL: [7.5, 92], gloveR: [38.5, 92], shoeL: [9, 108], shoeR: [24, 108] },
+	ends: { body: 'head' },
+	thick: { body: 7, head: 6, beret: 9, 'beret*': 4, upperArmL: 5, upperArmR: 5, thighL: 6, thighR: 6, 'gloveL*': 4, 'gloveR*': 4 },
+	keep: [
+		['body', 'beret', 0.85],
+		['thighL', 'shoeL', 0.45],
+		['thighR', 'shoeR', 0.45],
+		['upperArmL', 'gloveL', 0.3],
+		['upperArmR', 'gloveR', 0.3],
+	],
+	// His neck a little either way, his elbows bending forward, his knees back
+	limits: {
+		head: [-0.5, 0.5],
+		beret: [-0.3, 0.3],
+		forearmL: [-0.1, 2.5],
+		forearmR: [-0.1, 2.5],
+		gloveL: [-0.9, 0.9],
+		gloveR: [-0.9, 0.9],
+		thighL: [-0.6, 2.2],
+		thighR: [-0.6, 2.2],
+		shinL: [-2.5, 0.1],
+		shinR: [-2.5, 0.1],
+		shoeL: [-0.5, 0.7],
+		shoeR: [-0.5, 0.7],
+	},
+	floor: MIME_FEET.y,
+}
+/** A rag doll of him, let go from a pose: tripped, or knocked silly; on flat ground, or ground as high as `floorAt` says, as he stands. */
+export const ragdollOf = (pose: MimePose, floorAt?: (x: number) => number) => new Ragdoll(SKELETON, place(pose), PAD, floorAt)
+
+/**
+ * Stunned: knock-kneed, swaying round and round on the spot, his head
+ * lolling, his arms hanging loose and swinging.
+ */
+export function dazed(t: number): MimePose {
+	const w = Math.sin(t * 0.08)
+	const v = Math.cos(t * 0.08)
+	const pose: MimePose = {
+		x: Math.round(w * 3),
+		y: 8,
+		angles: {
+			body: w * 0.12,
+			head: 0.25 + v * 0.3,
+			beret: -0.2 - v * 0.25,
+			upperArmL: 0.2 - w * 0.35,
+			forearmL: 0.25 + v * 0.1,
+			gloveL: 0.3,
+			upperArmR: -0.2 - w * 0.35,
+			forearmR: -0.25 + v * 0.1,
+			gloveR: -0.3,
+		},
+	}
+	return settle(pose, { L: [ANKLES.L[0] - 5, ANKLES.L[1]], R: [ANKLES.R[0] + 5, ANKLES.R[1]], knees: -1 })
+}
+
+/** Getting over something low going under him: how far out each foot goes, wide; how far he sinks between them; how high a foot comes up; how far he leans over the foot that's down. */
+const STEP_OVER = { out: 34, sink: 18, foot: 40, lean: 8 }
+
+/** Where his feet are, standing wide `spread` of the way, 0 to 1, across the PSD's canvas: each well out from under him. */
+export const steppingWide = (spread: number) => ({ L: ANKLES.L[0] - STEP_OVER.out * smooth(spread), R: ANKLES.R[0] + STEP_OVER.out * smooth(spread) })
+
+/**
+ * Getting over something low going under him, a foot at a time: his feet
+ * planted wide, `spread` of the way, 0 to 1, and sunk between them; then
+ * each foot up off the floor `liftL` and `liftR` of the way, its knee up in
+ * front, while it's going under that one, him leaning over the other; his
+ * arms out to balance, the higher he's up.
+ */
+export function steppingOver(liftL: number, liftR: number, t: number, spread = 1): MimePose {
+	const l = smooth(liftL)
+	const r = smooth(liftR)
+	const up = Math.max(l, r)
+	const feet = steppingWide(spread)
+	const pose: MimePose = {
+		x: Math.round((l - r) * STEP_OVER.lean),
+		y: Math.round(STEP_OVER.sink * smooth(spread)),
+		angles: {
+			body: 0.08 * (r - l),
+			head: -0.2 * up + Math.sin(t * 0.021) * 0.06,
+			beret: 0.25 * up,
+			upperArmL: 0.03 + 0.4 * smooth(spread) + 0.9 * up,
+			forearmL: 0.04 - 0.5 * up,
+			upperArmR: -0.03 - 0.4 * smooth(spread) - 0.9 * up,
+			forearmR: -0.02 + 0.5 * up,
+		},
+	}
+	return settle(pose, {
+		L: [feet.L - 6 * l, ANKLES.L[1] - STEP_OVER.foot * l, 0.4 * l],
+		R: [feet.R - 6 * r, ANKLES.R[1] - STEP_OVER.foot * r, 0.4 * r],
+	})
 }

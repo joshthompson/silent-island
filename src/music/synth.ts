@@ -34,6 +34,12 @@ export type Voice =
 	/** A saxophone: a breathy, reedy saw and square, scooped up into each note, vibrato coming in as it's held. */
 	| 'sax'
 	| 'kick'
+	/** FOREST: a heartbeat: a soft, low lub, and a dub after it. */
+	| 'heart'
+	/** FOREST: the ground rumbling: a deep roar, swelling and dying away over `duration`. */
+	| 'rumble'
+	/** FOREST: something huge going by: a rush of air, rising and falling over `duration`. */
+	| 'whoosh'
 	/** A big floor tom: a deep skin dropping onto its note, a stick's crack and a thump, ringing on for `duration`. */
 	| 'tom'
 	| 'snare'
@@ -116,6 +122,7 @@ export function parse(track: Track, steps: number): Parsed {
 
 export const isDrum = (voice: Voice) =>
 	voice === 'kick' ||
+	voice === 'heart' ||
 	voice === 'snare' ||
 	voice === 'hat' ||
 	voice === 'crash' ||
@@ -174,6 +181,63 @@ export function playVoice(
 			osc.connect(env)
 			osc.start(time)
 			osc.stop(time + 0.25)
+			return
+		}
+		case 'heart': {
+			// Lub, and dub a moment after, softer and a touch higher
+			for (const [at, hz, level] of [
+				[0, 58, 1],
+				[0.2, 66, 0.7],
+			]) {
+				const osc = ctx.createOscillator()
+				osc.frequency.setValueAtTime(hz * 1.6, time + at)
+				osc.frequency.exponentialRampToValueAtTime(hz, time + at + 0.06)
+				const g = ctx.createGain()
+				g.gain.setValueAtTime(0, time + at)
+				g.gain.linearRampToValueAtTime(level, time + at + 0.012)
+				g.gain.exponentialRampToValueAtTime(0.001, time + at + 0.2)
+				osc.connect(g).connect(env)
+				osc.start(time + at)
+				osc.stop(time + at + 0.22)
+			}
+			env.gain.setValueAtTime(gain, time)
+			return
+		}
+		case 'rumble':
+		case 'whoosh': {
+			const src = ctx.createBufferSource()
+			src.buffer = noise(ctx)
+			src.loop = true
+			const filter = ctx.createBiquadFilter()
+			const rumble = voice === 'rumble'
+			filter.type = rumble ? 'lowpass' : 'bandpass'
+			filter.Q.value = rumble ? 6 : 1.2
+			filter.frequency.setValueAtTime(rumble ? 70 : 300, time)
+			if (!rumble) filter.frequency.exponentialRampToValueAtTime(1400, time + duration * 0.5)
+			filter.frequency.exponentialRampToValueAtTime(rumble ? 45 : 200, time + duration)
+			env.gain.setValueAtTime(0.0001, time)
+			env.gain.exponentialRampToValueAtTime(gain, time + duration * (rumble ? 0.25 : 0.5))
+			env.gain.exponentialRampToValueAtTime(0.0001, time + duration)
+			src.connect(filter).connect(env)
+			src.start(time)
+			src.stop(time + duration + 0.05)
+			if (rumble) {
+				// And the deep shudder under it
+				const sub = ctx.createOscillator()
+				sub.frequency.setValueAtTime(38, time)
+				const wobble = ctx.createOscillator()
+				wobble.frequency.value = 7
+				const depth = ctx.createGain()
+				depth.gain.value = 6
+				wobble.connect(depth).connect(sub.frequency)
+				const g = ctx.createGain()
+				g.gain.value = 0.8
+				sub.connect(g).connect(env)
+				sub.start(time)
+				wobble.start(time)
+				sub.stop(time + duration + 0.05)
+				wobble.stop(time + duration + 0.05)
+			}
 			return
 		}
 		case 'tom': {

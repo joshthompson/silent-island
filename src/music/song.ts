@@ -1,4 +1,6 @@
+import { ON as FOREST } from '../forest' // FOREST
 import type { Track, Voice } from './synth'
+import { WOODWIND } from './woodwind' // FOREST
 
 /**
  * Silent Island's song, in A minor, made of riffs: two bars each, over the same
@@ -12,7 +14,7 @@ import type { Track, Voice } from './synth'
  * half a bar (one chord) to a line.
  */
 
-export const BPM = 120
+export const BPM = FOREST ? WOODWIND.bpm : 120 // FOREST: was 120
 export const STEPS_PER_BEAT = 4
 export const STEPS_PER_BAR = 16
 /** A riff is two bars. */
@@ -62,7 +64,8 @@ const bass = (id: string, pattern: string, voice: Track['voice'] = 'bass', gain 
 	tracks: [{ voice, pattern, gain, gate }],
 })
 
-export const RIFFS: Riff[] = [
+/** The song's riffs: in the forest, its own song's. */
+export const RIFFS: Riff[] = FOREST ? WOODWIND.riffs : [ // FOREST: was without the forest's
 	// --- Lead ---------------------------------------------------------------
 	// A bright square tune, up and down the chords
 	lead(
@@ -168,7 +171,7 @@ const hit = (step: number, voice: Voice, gain: number, accent = false): DrumHit 
  * the tokens collected, in this order. A kick on one, then the backbeat,
  * then hats, then the fills that make it groove.
  */
-export const DRUM_BEAT: DrumHit[] = [
+export const DRUM_BEAT: DrumHit[] = FOREST ? WOODWIND.drums : [ // FOREST: was without the forest's
 	hit(0, 'kick', 0.28, true),
 	hit(4, 'snare', 0.09, true),
 	hit(8, 'kick', 0.28, true),

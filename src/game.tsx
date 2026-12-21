@@ -35,18 +35,21 @@ import {
 import { backdrop } from './backdrop'
 import * as demos from './demos' // DEMO
 import * as dj from './dj' // DJ
+import * as forest from './forest' // FOREST
+import { STORY } from './story' // FOREST
+import { conversation } from './conversation' // FOREST
 import * as music from './music/music'
 import { oldBeat } from './music/old'
-import { DRUM_BEAT, RIFF, RIFF_PARTS, RIFF_STEPS } from './music/song'
+import { DRUM_BEAT, RIFF, RIFF_PARTS, RIFF_STEPS, type RiffPart } from './music/song'
 import { NPC_IMAGES, NPC_KINDS } from './npcs'
 import { TAIL, type Talker, bubbleSize, drawBubble, talker } from './dialog'
 
 /** The view, in art pixels, 16:9. It's drawn at 2×: 1280×720 on the screen. */
 export const VIEW = { w: 640, h: 360 }
 /** How far the world goes: the level, and the demos past it with ?demo. */
-const WORLD_WIDTH = dj.ON ? dj.END : demos.END // DEMO, DJ: was LEVEL_WIDTH
+const WORLD_WIDTH = forest.ON ? forest.END : dj.ON ? dj.END : demos.END // DEMO, DJ, FOREST: was LEVEL_WIDTH
 /** Where the world starts, on the left: with ?dj, at the DJ set. */
-const WORLD_LEFT = dj.ON ? dj.START : 0 // DJ: was 0
+const WORLD_LEFT = forest.ON ? forest.START : dj.ON ? dj.START : 0 // DJ, FOREST: was 0
 /** The wall at the left end of the level: its top, far up out of sight, and its foot, well under the ground. */
 const LEFT_WALL = { top: -2000, bottom: wy(760) }
 /** A stage's side, with a pit beside it, is a wall this far down. */
@@ -134,6 +137,33 @@ const CROUCH_SPEED = 1.5
 const WALL_SLIDE = 1.6
 /** Going up against a wall, gravity's only this much of itself: he slides on up it a while. */
 const WALL_RISE_GRAVITY = 0.45
+/**
+ * Past the top of a jump, or falling at all, gravity's this much stronger:
+ * up's floaty and down's quick, so a jump hangs then drops. A double jump
+ * still clears the widest gap with room to spare.
+ */
+const FALL_GRAVITY = 1.1
+/**
+ * Over the top of a jump, its top tenth of the height, on the way up and on
+ * the way down, gravity's only `gravity` of itself: he hangs there a moment.
+ * That's while he's going up or down slower than `below`: at half gravity
+ * the top tenth of a jump is √(1/19) of its speed.
+ */
+const APEX = { gravity: 0.5, below: 0 } // Off for now: on, below is Math.sqrt(1 / 19) * -JUMP
+/**
+ * Landing he squashes down and out: at most `out` pixels wider and `down`
+ * shorter, his legs bending `sink`, easing back over `hard` ticks from a
+ * jump, `soft` from a little drop.
+ */
+const LAND_SQUASH = { out: 4, down: 3, sink: 2, hard: 10, soft: 5 }
+/**
+ * Kicking off a wall he's pressed flat against it, tick by tick: `narrow`
+ * pixels narrower, and his body kept `stick` of the way back to the wall
+ * while his feet are still on it, then springing off after him.
+ */
+const WALL_PRESS = { narrow: [6, 6, 6, 4, 2, 1], stick: [1, 1, 1, 0.45, 0.15] }
+/** The last column of his round body, in his art: his back, kicking off a wall. */
+const BLIP_BACK = 30
 /** A wall jump kicks him away this fast. */
 const WALL_KICK = 4
 /** Ticks after leaving a wall that a jump still counts as off it. */
@@ -299,6 +329,8 @@ const BLINK_HARD = [2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 1, 1, 1]
 const HARD_LANDING = 6.5
 /** The music bar: where the speaker is that notes play at, 80% along, and how far apart a step's notes are. */
 const SPEAKER_X = Math.round(VIEW.w * 0.8)
+/** FOREST: Blip's heartbeat on the bar, a little heart. */
+const HEART_NOTE = ['XX.XX', 'XXXXX', '.XXX.', '..X..']
 const STEP_PX = 4
 /** Where the clef is, and its staff's five lines, down from the top of the bar. */
 const CLEF_X = 5
@@ -325,6 +357,10 @@ export interface Platform {
 	hills?: { x: number; y: number }[]
 	/** A hilly stage drawn once, kept. */
 	drawn?: HTMLCanvasElement
+	/** FOREST: its top runs straight from each of its hills to the next, not easing between them (a rope bridge's planks, close together). */
+	straight?: boolean
+	/** FOREST: he stays on it however fast it drops away under him (a rope bridge, sagging under him as he walks). */
+	clings?: boolean
 	mover?: { dx: number; dy: number; legTicks: number; count: number }
 	/** DEMO: it moves about (a demo's moving platform), so it's no edge to grab hold of. */
 	moves?: boolean
@@ -395,6 +431,13 @@ interface Zipline {
 	cool: number
 }
 
+/** FOREST: a ladder up from its foot to its top, at x: he climbs it, and steps off onto what's at either end. */
+export interface Ladder {
+	x: number
+	top: number
+	bottom: number
+}
+
 interface Enemy {
 	id: string
 	kind: EnemyKind
@@ -424,6 +467,15 @@ const overlaps = (
 ) => a.l < b.r && a.r > b.l && a.t < b.b && a.b > b.t
 
 const isDown = (...keys: string[]) => keys.some((k) => Key.isDown(k))
+/** Every key the game reads, to let go of when it pauses. */
+const GAME_KEYS = ['ArrowRight', 'd', 'D', 'ArrowLeft', 'a', 'A', 'ArrowUp', ' ', 'w', 'W', 'ArrowDown', 's', 'S']
+/** The keys that pause. Any key carries on, but these. */
+const PAUSE_KEYS = ['p', 'P', 'Escape']
+/** FOREST: a ladder: how near it he has to be to get on it, how fast he climbs, and how far apart its rungs, a step each. */
+const LADDER = { reach: 10, speed: 1.8, rung: 8 }
+const MODIFIERS = ['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'Fn']
+/** Over the game while it's paused. */
+const PAUSE_DIM = 'rgba(20, 16, 34, 0.6)'
 
 // Baked once: every Scene uses the same images
 const FISH = [art.spearfish(0), art.spearfish(1)]
@@ -461,6 +513,15 @@ const HURT_TICKS = 90
 const POWER_TICKS = 600
 const POWER_WARN = 120
 const POWER_TEMPO = 2
+/**
+ * The gold cape's power: his cape gold, and as many jumps in the air as he
+ * likes, flying, for as long as the plectrum's lasts; flickering back to red
+ * at the end.
+ */
+const FLIGHT_TICKS = POWER_TICKS
+const FLIGHT_WARN = POWER_WARN
+/** The bells as he flaps in the gold cape, jump after jump. */
+const FLAP_NOTES = ['C6', 'D6', 'E6', 'G6', 'A6']
 const RAINBOW = ['#ef3e3e', '#f7931e', '#f9d62e', '#4cc552', '#2f9bea', '#7b4fd6']
 /** The plectrum's size, in art pixels: wide and round at the top, a point at the bottom. */
 const PLECTRUM_SIZE = { w: 14, h: 16 }
@@ -494,6 +555,8 @@ const XYLOPHONE_TOP_DEEPEST = 11
 const XYLOPHONE_TOP_LESS = 1
 /** How thick a bar is, seen from the front. */
 const XYLOPHONE_THICK = 6
+/** How many pixels a tick Blip's drawn moving up onto the middle of a bar's top, or back down off it. */
+const PERCH_EASE = 2
 const XYLOPHONE_WOOD = '#7a4a28'
 const XYLOPHONE_WOOD_LIGHT = '#a8703f'
 const XYLOPHONE_PIN_COLOUR = '#d9d4c7'
@@ -531,12 +594,15 @@ export function createLevel() {
 	const ceilings: Ceiling[] = []
 	const ziplines: Zipline[] = []
 	const ropes: Rope[] = []
+	/** FOREST: ladders to climb. */
+	const ladders: Ladder[] = []
 	const enemies: Enemy[] = []
 	// The slingshots: on the riser, and at the end of the demos
 	const slings: Sling[] = [wx(SLINGSHOT.x), demos.SLINGSHOT_X /* DEMO */].map((x) => ({ x, ground: 0, fired: 99 }))
 	/** The one he's in, or was in last. */
 	let slingIn = slings[0]
 	music.resetSong()
+	if (forest.ON) music.collectEverything() // FOREST: its song's playing from the start
 	let score = 0
 	let tick = 0
 	/** Ticks since a note played at the music bar's speaker, and whose. */
@@ -614,6 +680,8 @@ export function createLevel() {
 		coyoteUntil: -1,
 		/** How fast the ground under him went up or down last tick, running over hills. */
 		groundVy: 0,
+		/** How far up he's drawn from where he stands: on a xylophone bar, back on the middle of its top, not its front edge. */
+		perch: 0,
 		/** The thin platform he's just dropped through, and till when he won't land on it. */
 		dropFrom: null as Platform | null,
 		dropUntil: -1,
@@ -635,9 +703,21 @@ export function createLevel() {
 		hurt: 0,
 		/** Ticks of the rainbow plectrum's power left. */
 		power: 0,
+		/** Ticks of the gold cape's power left: as many jumps as he likes. */
+		flight: 0,
+		/** Flung by an enemy: flying on, not slowing in the air, till he lands. */
+		flung: false,
+		/** Gone up since he was last on the ground: so the top of a jump hangs, and walking off a ledge doesn't. */
+		rose: false,
+		/** FOREST: wearing his cape: without it, one jump, none in the air. */
+		caped: true,
+		/** FOREST: on a ladder, climbing; and how far he's climbed, for his steps up its rungs. */
+		ladder: null as Ladder | null,
+		climbed: 0,
 	}
 	if (demos.START_THERE) demos.startAt(player) // DEMO
 	if (dj.ON) dj.startAt(player) // DJ
+	if (forest.ON) forest.startAt(player) // FOREST
 	let lookAhead = player.facing * VIEW.w * LOOK_AHEAD
 	/** Blip's speed, smoothed: which way he's been heading, for the camera. */
 	const momentum = { x: 0, y: 0 }
@@ -666,8 +746,9 @@ export function createLevel() {
 		// Game state lives in plain objects, ported from the ActionScript, so
 		// every Controller is read afresh each paint
 		volatile: true,
-		images: [...Object.values(PICKUP), ...PUFF, art.BLIP_FRAME, ...art.BLIP_EYES, ...art.BLIP_EYES_LOOK.flat(2), art.TOKEN_FLASH, art.RIFF_FLASH, art.CLEF, ...NPC_IMAGES],
-		assetOrder: ['hud', 'popup', 'speech', 'player', 'puff', 'enemy', 'token', 'riff', 'npc', 'zipline', 'sign', 'platform', 'scenery', 'background'],
+		images: [...Object.values(PICKUP), ...PUFF, art.BLIP_FRAME, ...art.BLIP_EYES, art.BLIP_NO_EYES, ...art.BLIP_EYES_LOOK.flat(2), art.TOKEN_FLASH, art.RIFF_FLASH, art.CLEF, ...NPC_IMAGES],
+		// The mimes over Blip: he's in their hands, or under their feet; and things just in front of him (a rope bridge's near rail)
+		assetOrder: ['hud', 'popup', 'speech', 'mime', 'front', 'player', 'puff', 'enemy', 'token', 'riff', 'npc', 'zipline', 'sign', 'platform', 'scenery', 'background'],
 		setup: (s) => {
 			scene = s
 			scene.addController(background(), speakerStack())
@@ -774,7 +855,7 @@ export function createLevel() {
 			scene.addController(worldBits(), ...slings.map(slingshot))
 
 			TOKENS.forEach(([x, y], i) => scene.addController(token(i, wx(x), wy(y))))
-			for (const def of RIFF_PICKUPS) scene.addController(riffPickup(def))
+			for (const def of forest.ON ? [] : RIFF_PICKUPS) scene.addController(riffPickup(def)) // FOREST: was every one; the forest's song has its own riffs
 			NPCS.forEach((def, i) => scene.addController(npc(i, def)))
 			// Signs: by the first zipline's high post, and behind the climb
 			const firstZip = ziplines[0]
@@ -806,11 +887,22 @@ export function createLevel() {
 					return p
 				},
 				addWall: (x, top, bottom, blocks) => walls.push({ x, top, bottom, blocks }),
+				addBlock: (x, w, y, depth, drawn = true) => {
+					// One the demo draws itself is no ground to come back to, falling
+					const p: Platform = { id: `platform-${platforms.length}`, kind: drawn ? 'tower' : 'demo', x, y, w, hit: 99, depth }
+					platforms.push(p)
+					if (drawn) scene.addController(platformController(p))
+					walls.push({ x, top: y, bottom: y + depth, blocks: 'right' }, { x: x + w, top: y, bottom: y + depth, blocks: 'left' })
+					ceilings.push({ y: y + depth, left: x, right: x + w })
+					return p
+				},
 				view: () => ({ x: viewAt.x, y: viewAt.y, w: VIEW.w, h: VIEW.h }),
 				topAt,
 				takeNote: takeNoteFromBar,
 				collectNote: collectToken,
-				hurt: (x) => hurt({ x } as Enemy),
+				// With the plectrum's power, nothing hurts him
+				hurt: (x) => player.power === 0 && hurt({ x } as Enemy),
+				goldCape,
 				dust,
 				shake: (n) => {
 					shake = Math.max(shake, n)
@@ -820,6 +912,47 @@ export function createLevel() {
 			demos.build(world)
 			// DJ: with ?dj, the DJ set, its own level off past the demos
 			if (dj.ON) dj.build({ ...world, addRope })
+			// FOREST: with ?forest, the forest, one screen of its own
+			if (forest.ON) {
+				forest.build({
+					...world,
+					player,
+					addLadder: (x, top, bottom) => ladders.push({ x, top, bottom }),
+					say: (id, lines, at, may) => {
+						const talk = talker(lines)
+						scene.addController(speech(id, may ? { ...talk, update: (near) => talk.update(near && may()) } : talk, at))
+						return talk
+					},
+					dropNotes,
+					restoreBeat,
+					wake: () => wake(),
+					converse: (lines, done) => {
+						conversation.open(lines, () => {
+							hold()
+							done?.()
+						})
+						hold()
+					},
+					awake: () => player.woken && player.waking === 0 && !STORY.out,
+					giveCape: () => {
+						player.caped = true
+						hangCape()
+						hintUntil = tick + 600
+					},
+					beat: () => music.groove(),
+					addZipline: (from, to, sag) => {
+						const left = from.x < to.x ? from : to
+						const right = from.x < to.x ? to : from
+						const line: Zipline = { x1: left.x, y1: left.y, x2: right.x, y2: right.y, sag, d: 0, dv: 0, t: 0.5, cool: 0 }
+						ziplines.push(line)
+						scene.addController(zipline(line, ziplines.length - 1))
+					},
+				})
+				// Starting high up: the view there already
+				groundY = player.y
+				camera.x = clamp(player.x - VIEW.w / 2, WORLD_LEFT, WORLD_WIDTH - VIEW.w)
+				camera.y = clamp(player.y - GROUND_ON_SCREEN, forest.CAMERA.top, forest.CAMERA.bottom)
+			}
 			addStageSides()
 			scene.addController(blip(), hud(), beatManager())
 		},
@@ -870,7 +1003,7 @@ export function createLevel() {
 			// holding down stood still, further
 			if (player.platform) {
 				const drop = dropNear()
-				const want = drop >= CAMERA_LOOK.from ? Math.min(drop, CAMERA_LOOK.most) : 0
+				const want = drop >= CAMERA_LOOK.from ? Math.min(drop, forest.ON ? forest.LOOK_DOWN : CAMERA_LOOK.most) : 0 // FOREST: was CAMERA_LOOK.most
 				ledge += (want - ledge) * (want > ledge ? CAMERA_LOOK.ease : CAMERA_LOOK.back)
 			}
 			const still = player.platform && player.down && Math.abs(player.vx) < 0.3 && !player.zip && !player.sling
@@ -896,7 +1029,7 @@ export function createLevel() {
 				groundY = player.y
 			}
 			camera.y += (targetY - camera.y) * follow
-			camera.y = clamp(camera.y, top, CAMERA_BOTTOM)
+			camera.y = forest.ON ? clamp(camera.y, forest.CAMERA.top, forest.CAMERA.bottom) : clamp(camera.y, top, CAMERA_BOTTOM) // FOREST: was clamp(camera.y, top, CAMERA_BOTTOM)
 			// A stomp shakes the view a pixel or two, mostly up and down, dying away
 			let shakeX = 0
 			let shakeY = 0
@@ -2140,15 +2273,17 @@ export function createLevel() {
 		popup(`+${points}`, x, y)
 	}
 
-	function dust(x: number, y: number) {
+	/** A puff of dust round x; or, given `out`, spreading out from x that way only: off a wall, not over it. */
+	function dust(x: number, y: number, out?: -1 | 1) {
 		const id = `puff-${popupCount++}`
+		const left = out === undefined ? x - 8 : out > 0 ? x : x - 16
 		scene.addController(
 			createController({
 				frames: PUFF,
 				init: () => ({
 					id,
 					type: 'puff',
-					x: () => Math.round(x - 8),
+					x: () => Math.round(left),
 					y: () => Math.round(y - 5),
 					width: () => 16,
 					height: () => 5,
@@ -2646,9 +2781,10 @@ export function createLevel() {
 	/**
 	 * What a character says when Blip comes near, in a bubble over its head
 	 * (`at`): typed out a line at a time, without stopping play. The bubble
-	 * keeps on screen, its tail still pointing at the speaker.
+	 * keeps on screen, its tail still pointing at the speaker. One hanging
+	 * upside down (`below`) has it under it instead, its tail up.
 	 */
-	function speech(id: string, talk: Talker, at: () => { x: number; y: number }) {
+	function speech(id: string, talk: Talker, at: () => { x: number; y: number; below?: boolean }) {
 		let size = { w: 0, h: 0 }
 		// Over the speaker, but kept on screen (where the camera is as it paints)
 		const left = () => {
@@ -2656,12 +2792,15 @@ export function createLevel() {
 			return Math.round(clamp(x, Math.round(camera.x) + 4, Math.round(camera.x) + VIEW.w - size.w - 4))
 		}
 		return createController({
-			drawReach: { top: 1, bottom: TAIL + 1, left: 1, right: 1 },
+			drawReach: { top: TAIL + 1, bottom: TAIL + 1, left: 1, right: 1 },
 			init: () => ({
 				id: `${id}-speech`,
 				type: 'speech',
 				x: left,
-				y: () => Math.round(at().y - SPEECH_GAP - TAIL - size.h),
+				y: () => {
+					const p = at()
+					return Math.round(p.below ? p.y + SPEECH_GAP + TAIL : p.y - SPEECH_GAP - TAIL - size.h)
+				},
 				width: () => size.w,
 				height: () => size.h,
 			}),
@@ -2673,8 +2812,9 @@ export function createLevel() {
 			},
 			draw: ({ ctx }) => {
 				const now = talk.showing()
-				if (!now || !size.w) return
-				drawBubble(ctx, now.rows, now.shown, now.age, size.w, size.h, at().x - left())
+				if (!now || !size.w || conversation.active()) return // FOREST: was without conversation.active()
+				const p = at()
+				drawBubble(ctx, now.rows, now.shown, now.age, size.w, size.h, p.x - left(), p.below)
 			},
 		})
 	}
@@ -2809,6 +2949,7 @@ export function createLevel() {
 			const a = h[i - 1]
 			const b = h[i]
 			const t = (x - a.x) / (b.x - a.x)
+			if (p.straight) return a.y + (b.y - a.y) * t // FOREST
 			return a.y + ((b.y - a.y) * (1 - Math.cos(Math.PI * t))) / 2
 		}
 		return h[h.length - 1].y
@@ -2823,6 +2964,7 @@ export function createLevel() {
 			const a = h[i - 1]
 			const b = h[i]
 			const t = (x - a.x) / (b.x - a.x)
+			if (p.straight) return (b.y - a.y) / (b.x - a.x) // FOREST
 			return ((b.y - a.y) * Math.PI * Math.sin(Math.PI * t)) / (2 * (b.x - a.x))
 		}
 		return 0
@@ -2948,7 +3090,7 @@ export function createLevel() {
 				id: 'blip',
 				type: 'player',
 				x: () => Math.round(player.x) - art.BLIP_FEET.x,
-				y: () => Math.round(player.y) - art.BLIP_FEET.y,
+				y: () => Math.round(player.y) - art.BLIP_FEET.y - player.perch,
 				width: () => w,
 				height: () => h,
 				origin: () => art.BLIP_FEET,
@@ -2980,21 +3122,29 @@ export function createLevel() {
 				const theta = player.stride
 				const pose = poseShape()
 
-				// Squash on landing, stretch going up, and breathe when still
+				// Squash on landing, pressed flat on a wall kicking off it,
+				// stretch going up, and breathe when still
 				let bw = body.w + pose.widen
 				let bh = body.h - pose.shrink
+				/** Pixels narrower, pressed against the wall he's kicking off. */
+				const pressed = !pose.shrink && player.kick ? (WALL_PRESS.narrow[player.kick.age] ?? 0) : 0
+				/** Pixels his legs bend, landing. */
+				let sink = 0
 				if (pose.shrink > 0) {
 					// Already squashed down
-				} else if (player.stomping || (player.kick && player.kick.age < 7)) {
-					// Stretched long: plunging, or springing off a wall
+				} else if (pressed > 0) {
+					// Flat against the wall, a little taller for it
+					bw -= pressed
+					bh += Math.ceil(pressed / 2)
+				} else if (player.stomping) {
+					// Stretched long, plunging
 					bw -= 4
 					bh += 3
-				} else if (player.squash > 4) {
-					bw += 4
-					bh -= 3
 				} else if (player.squash > 0) {
-					bw += 2
-					bh -= 1
+					// Down and out, easing back a pixel at a time
+					bw += Math.min(LAND_SQUASH.out, Math.ceil(player.squash / 2))
+					bh -= Math.min(LAND_SQUASH.down, Math.ceil(player.squash / 3))
+					sink = Math.min(LAND_SQUASH.sink, Math.floor(player.squash / 3))
 				} else if (!grounded && player.vy < -2) {
 					bw -= 2
 					bh += 2
@@ -3010,16 +3160,29 @@ export function createLevel() {
 				const bob = running && Math.cos(2 * theta) < -0.4 ? -1 : 0
 
 				const img = image(art.BLIP_FRAME)
-				const eyes = image(art.blipEyes(eyeFrame(), idle.lx, idle.ly))
+				// FOREST: climbing a ladder, Blip's seen from behind: no eyes
+				const fromBehind = player.ladder !== null
+				const eyes = image(fromBehind ? art.BLIP_NO_EYES : art.blipEyes(eyeFrame(), idle.lx, idle.ly))
 				if (!img || !eyes) return
-				const dx = Math.round(art.BLIP_FEET.x - (art.BLIP_FEET.x * bw) / body.w)
+				// Squashed round his feet; pressed on a wall, round its side of him (his back)
+				const across = (w: number) => Math.round(art.BLIP_FEET.x - (art.BLIP_FEET.x * w) / body.w)
+				let dx = pressed > 0 ? across(bw + pressed) + pressed : across(bw)
+				// Kicking off, his body's kept back against the wall a moment,
+				// as his feet are, then springs off after him
+				const stick = pressed > 0 && player.kick ? (WALL_PRESS.stick[player.kick.age] ?? 0) : 0
+				if (stick > 0 && player.kick) {
+					const wallAt = art.BLIP_FEET.x + (player.kick.x - Math.round(player.x)) * -player.facing
+					// Where his back's last column is just short of the wall
+					const flat = wallAt - Math.round(((BLIP_BACK + 1) * bw) / body.w)
+					dx = Math.round(dx + (flat - dx) * stick)
+				}
 				const sy = bh / body.h
 				const sx = bw / body.w
 				// Only the round body squashes; the stem rides on top of it at its
 				// own size, so no row of it is ever squeezed out
 				const NECK = art.BLIP_NECK
 				const bodyH = Math.round((body.h - NECK) * sy)
-				const bodyTop = body.h + bob + pose.drop - bodyH
+				const bodyTop = body.h + bob + pose.drop + sink - bodyH
 				const rowY = (row: number) => (row < NECK ? bodyTop - (NECK - row) : bodyTop + (row - NECK) * sy)
 				// Leaning back in a slide: the body shifts back whole, so his eyes
 				// keep their shape, and the stem tilts back above it
@@ -3040,12 +3203,14 @@ export function createLevel() {
 				const inner = { x: dx + corner.x * sx + pose.back, y: cornerY }
 				// Blip squashed to this size, made at art resolution so every pixel
 				// stays on the grid
-				const sprite = squashedBlip(img.image, eyes.image, `${eyeFrame()}:${idle.lx}:${idle.ly}`, bw, bodyH)
+				const sprite = squashedBlip(img.image, eyes.image, fromBehind ? 'behind' : `${eyeFrame()}:${idle.lx}:${idle.ly}`, bw, bodyH)
 				const spriteTop = bodyTop - NECK
 				// The body covers what's under it, so a gap against it is a hole too
 				const onBody = (x: number, y: number) => sprite.covers(x - dx - pose.back, y - spriteTop)
-				ctx.fillStyle = art.RED
-				art.drawCloth(ctx, [...outer, inner], outer, onBody)
+				// Gold in the gold cape, a glint running over it now and then, flickering back to red as it runs out
+				const gold = player.flight > FLIGHT_WARN || (player.flight > 0 && player.flight % 12 < 7)
+				ctx.fillStyle = gold ? (tick % 40 < 4 ? art.GOLD_LIGHT : art.GOLD) : art.RED
+				if (player.caped) art.drawCloth(ctx, [...outer, inner], outer, onBody) // FOREST: was unconditional
 
 				// The stem bends row by row: its tip sways most, easing to nothing
 				// where it meets the body, which doesn't sway at all
@@ -3060,7 +3225,7 @@ export function createLevel() {
 
 				// Legs
 				ctx.fillStyle = art.INK
-				const hipY = hips.y + bob + pose.drop
+				const hipY = hips.y + bob + pose.drop + sink
 				const legs: [number, number][] = [
 					[hips.left, theta],
 					[hips.right, theta + Math.PI],
@@ -3079,7 +3244,7 @@ export function createLevel() {
 					const front = hx === hips.left
 					let fx = hx
 					let lift = 0
-					// Feet flat on a wall: a sole against it, a pixel off its face
+					// Feet flat on a wall: a sole against it, a pixel out from the leg
 					const onWall = (fx: number, fy: number, side: number) => {
 						art.drawLine(ctx, hx, hipY, fx, fy, 2)
 						ctx.fillRect(fx + (side < 0 ? -1 : 1), fy - 2, 1, 4)
@@ -3088,7 +3253,8 @@ export function createLevel() {
 						// Reaching to the wall in front of him, one foot high and
 						// one low, scuffing as he slides down
 						const scuff = player.wallSliding && (tick >> 2) % 2 === (front ? 0 : 1) ? 1 : 0
-						onWall(3, (front ? 46 : 50) + pose.drop - scuff, -1)
+						// The sole on the wall's face: he's HALF from it, the leg's end a pixel off
+						onWall(art.BLIP_FEET.x - HALF + 1, (front ? 46 : 50) + pose.drop - scuff, -1)
 						continue
 					}
 					if (kick && kick.age < 3) {
@@ -3132,6 +3298,12 @@ export function createLevel() {
 						const t = (kick.age - 3) / 9
 						fx = Math.round(hx + (front ? 6 : 5) * (1 - t) + (front ? -1 : 1) * t)
 						lift = Math.round(2 * t)
+					} else if (player.ladder) {
+						// FOREST: climbing, a foot up on the rung above, then the other, the one on the rung under him
+						// (his feet in on the rungs, between its rails, so they show)
+						const up = Math.floor(player.climbed / LADDER.rung) % 2 === (front ? 0 : 1)
+						fx = front ? hx + 3 : hx - 3
+						lift = up ? 5 : 0
 					} else if (player.stomping) {
 						// Legs together, feet first
 						fx = front ? hx + 2 : hx - 2
@@ -3345,6 +3517,11 @@ export function createLevel() {
 	 * on half pixels and leave slivers. Only the body squashes; the stem keeps
 	 * its height.
 	 */
+	/** His two eyes in his art: the columns each takes up, and its middle. */
+	const SQUASH_EYES = [
+		{ from: 0, to: 11, x: 5, y: 34.5 },
+		{ from: 11, to: art.BLIP_BODY.w, x: 17.5, y: 34.5 },
+	]
 	const squashCache = new Map<string, { canvas: HTMLCanvasElement; covers: (x: number, y: number) => boolean }>()
 	function squashedBlip(body: CanvasImageSource, eyes: CanvasImageSource, eye: string, w: number, bodyH: number) {
 		const key = `${w}x${bodyH}:${eye}`
@@ -3360,7 +3537,14 @@ export function createLevel() {
 		g.imageSmoothingEnabled = false
 		g.drawImage(body, 0, 0, bw0, NECK, 0, 0, w, NECK)
 		g.drawImage(body, 0, NECK, bw0, bh0 - NECK, 0, NECK, w, bodyH)
-		g.drawImage(eyes, 0, NECK, bw0, bh0 - NECK, 0, NECK, w, bodyH)
+		// His eyes keep their own shape, stretched they'd lose or double a
+		// row or column: each one only moves, to where its middle's squashed to
+		const sy = bodyH / (bh0 - NECK)
+		for (const eye of SQUASH_EYES) {
+			const x = Math.round(eye.x * (w / bw0 - 1))
+			const y = Math.round((eye.y - NECK) * (sy - 1))
+			g.drawImage(eyes, eye.from, NECK, eye.to - eye.from, bh0 - NECK, eye.from + x, NECK + y, eye.to - eye.from, bh0 - NECK)
+		}
 		const alpha = g.getImageData(0, 0, canvas.width, canvas.height).data
 		const covers = (x: number, y: number) =>
 			x >= 0 && y >= NECK && x < canvas.width && y < canvas.height && alpha[(y * canvas.width + x) * 4 + 3] > 0
@@ -3554,6 +3738,9 @@ export function createLevel() {
 
 	function animatePlayer() {
 		const grounded = player.platform !== null
+		// On a xylophone bar, drawn back on the middle of its top; easing there, and back off it
+		const perch = player.platform?.kind === 'key' ? Math.round((player.platform.depth ?? 0) / 2) : 0
+		player.perch += Math.max(-PERCH_EASE, Math.min(PERCH_EASE, perch - player.perch))
 		const speed = Math.abs(player.vx)
 		if (grounded && speed > 0.3 && player.pose !== 'slide') {
 			// Crouched, little quick steps
@@ -3578,7 +3765,7 @@ export function createLevel() {
 		const ease = (from: number, to: number) => from + (to - from) * (to > from ? 0.4 : 0.25)
 		// Holding down in the air he tucks up, but not flying fast (flung, or
 		// bounced high): then the air has his legs, down or not
-		const tucked = !grounded && player.down && !player.stomping && !player.sling && Math.hypot(player.vx, player.vy) < AIR_TRAIL.from
+		const tucked = !grounded && player.down && !player.stomping && !player.sling && !player.ladder && Math.hypot(player.vx, player.vy) < AIR_TRAIL.from // FOREST: was without !player.ladder
 		player.crouched = ease(player.crouched, player.pose === 'crouch' || asleep() || tucked ? 1 : 0)
 		player.slid = ease(player.slid, player.pose === 'slide' ? 1 : 0)
 		moveCape()
@@ -3613,6 +3800,9 @@ export function createLevel() {
 		let left = isDown('ArrowLeft', 'a', 'A')
 		let up = isDown('ArrowUp', ' ', 'w', 'W')
 		let down = isDown('ArrowDown', 's', 'S')
+		// FOREST: held still, for the story; knocked out
+		if (forest.ON && STORY.locked) right = left = up = down = false
+		if (forest.ON && STORY.out) player.idle = SLEEP_AFTER
 		// Left alone and still on the ground he nods off; a key wakes him.
 		// He starts the level asleep, and wakes by himself soon after.
 		if (!player.woken && asleep() && tick >= WAKE_AT_START) wake()
@@ -3628,6 +3818,13 @@ export function createLevel() {
 		player.down = down
 		if (player.blink > 0) player.blink--
 		if (player.hurt > 0) player.hurt--
+		if (player.flight > 0) {
+			player.flight--
+			if (player.flight === 0) {
+				music.playNote('bell', 'G5', 0.12, 0.3)
+				music.playNote('bell', 'C5', 0.12, 0.4, 0.1)
+			}
+		}
 		if (player.power > 0) {
 			player.power--
 			// A trail of notes off him all the while
@@ -3648,14 +3845,17 @@ export function createLevel() {
 			player.downHeld = down
 			return
 		}
-		// In the mime's hand he goes where it goes; every jump's a wriggle to get free
+		// In the mime's hand he goes where it goes; every jump's a wriggle to get free.
+		// Asleep, being grabbed wakes him
 		if (player.held) {
+			if (asleep()) wake()
 			if (up && !player.upHeld) {
 				player.held.wriggles++
 				player.squash = Math.max(player.squash, 4)
 			}
 			player.x = player.held.x
 			player.y = player.held.y
+			player.flung = false
 			player.vx = 0
 			player.vy = 0
 			player.platform = null
@@ -3672,6 +3872,13 @@ export function createLevel() {
 		}
 		if (player.rope) {
 			swingRope(left, right, up, down)
+			player.upHeld = up
+			player.downHeld = down
+			return
+		}
+		// FOREST: on a ladder, or getting on one
+		if (player.ladder || grabLadder(up, down)) {
+			climbLadder(left, right, up, down)
 			player.upHeld = up
 			player.downHeld = down
 			return
@@ -3749,7 +3956,7 @@ export function createLevel() {
 		} else if (pushLeft && !pushRight) {
 			player.vx -= ACCEL - G * SLOPE_PULL_RUN * pull
 			player.facing = -1
-		} else if (player.wallLock === 0) {
+		} else if (player.wallLock === 0 && !player.flung) {
 			player.vx *= FRICTION
 			if (Math.abs(player.vx) < 0.1) player.vx = 0
 		}
@@ -3761,7 +3968,7 @@ export function createLevel() {
 		} else if (player.stomping) {
 			// Straight down, with only a little steering
 			player.vx = clamp(player.vx, -1.2, 1.2)
-		} else if (player.pose !== 'slide') {
+		} else if (player.pose !== 'slide' && !player.flung) {
 			// Faster downhill, slower up. Faster than he can run, off a
 			// zipline say, it wears off rather than stopping dead
 			const most = MAX_SPEED * (1 + downhill * (downhill > 0 ? SLOPE_FAST : SLOPE_SLOW))
@@ -3772,6 +3979,14 @@ export function createLevel() {
 		const on = player.platform
 		if (on && (player.x + FOOT < on.x || player.x - FOOT > on.x + on.w)) {
 			player.platform = null
+			// FOREST: onto what carries on from it there, at his feet (a deck's end onto its bridge)
+			const next = forest.ON && platforms.find((q) => q !== on && !q.mover && player.x >= q.x && player.x <= q.x + q.w && Math.abs(topAt(q, player.x) - player.y) < 4)
+			if (next) {
+				player.platform = next
+				player.y = topAt(next, player.x)
+			}
+		}
+		if (on && !player.platform) {
 			// Off the end of a slope he carries on the way it was going
 			player.vy = player.groundVy
 			// For a moment he can still jump as if he were on it
@@ -3783,11 +3998,22 @@ export function createLevel() {
 			player.coyoteUntil = -1
 		}
 		if (!player.platform) {
-			// Jumping up into a wall he keeps going, sliding up it
+			// Jumping up into a wall he keeps going, sliding up it; once
+			// he's over the top of a jump he comes down quicker than he went up
 			const rising = wall !== 0 && player.vy < 0 && !player.stomping
-			const gravity = player.stomping ? G * 2.5 : rising ? G * WALL_RISE_GRAVITY : G
+			if (player.vy < -APEX.below) player.rose = true
+			const apex = player.rose && Math.abs(player.vy) < APEX.below
+			const gravity = player.stomping
+				? G * 2.5
+				: rising
+					? G * WALL_RISE_GRAVITY
+					: apex
+						? G * APEX.gravity
+						: player.vy >= 0
+							? G * FALL_GRAVITY
+							: G
 			player.vy = Math.min(player.vy + gravity, player.stomping ? STOMP_FALL : MAX_FALL)
-			if (rising && tick % 6 === 0) dust(player.x + wall * (HALF - 2), player.y - 4)
+			if (rising && tick % 6 === 0) dust(player.x + wall * HALF, player.y - 4, -wall as -1 | 1)
 		}
 		// Pushing into a wall in the air his feet go on it, and on the way
 		// down he slides down it slowly
@@ -3795,7 +4021,7 @@ export function createLevel() {
 		player.wallSliding = player.wallHold && player.vy > 0
 		if (player.wallSliding) {
 			player.vy = Math.min(player.vy, WALL_SLIDE)
-			if (tick % 10 === 0) dust(player.x + wall * (HALF - 2), player.y - 6)
+			if (tick % 10 === 0) dust(player.x + wall * HALF, player.y - 6, -wall as -1 | 1)
 		}
 
 		// A jump pressed a moment too soon, just before landing or reaching a
@@ -3824,7 +4050,7 @@ export function createLevel() {
 			player.kick = { age: 0, x: player.wallX, y: player.y }
 			player.squash = 0
 			player.leanSpeed += 1.6
-			dust(player.wallX - player.wallSide * 3, player.y - 3)
+			dust(player.wallX, player.y - 3, -player.wallSide as -1 | 1)
 			for (let i = 0; i < 6; i++) {
 				bits.push({
 					x: player.wallX - player.wallSide,
@@ -3835,8 +4061,14 @@ export function createLevel() {
 					colour: i % 2 ? BLOCK_LIGHT : art.PAPER,
 				})
 			}
-		} else if (jumped && player.jumps < 2) {
-			// Two jumps before landing again
+		} else if (jumped && (player.jumps < (player.caped ? 2 : 1) || player.flight > 0)) {
+			// (Without his cape, only off the ground)
+			// Two jumps before landing again; in the gold cape, as many as he likes, a glint off it each time
+			if (player.jumps >= 2) {
+				music.playNote('bell', FLAP_NOTES[player.jumps % FLAP_NOTES.length], 0.05, 0.15)
+				for (let i = 0; i < 5; i++)
+					bits.push({ x: player.x - player.facing * 8, y: player.y - 20 - Math.random() * 10, vx: -player.facing * Math.random() * 1.2, vy: 0.4 + Math.random() * 1.2, life: 10 + Math.floor(Math.random() * 8), colour: i % 2 ? art.GOLD : art.GOLD_LIGHT })
+			}
 			player.jumpUntil = -1
 			player.vy = jumpSpeed()
 			player.jumps++
@@ -3856,7 +4088,7 @@ export function createLevel() {
 		if (player.platform) {
 			const p = player.platform
 			const top = topAt(p, player.x)
-			if (p.hills && top - oldY - player.groundVy > G * 1.5) {
+			if (p.hills && !p.clings && top - oldY - player.groundVy > G * 1.5) { // FOREST: was without !p.clings
 				player.platform = null
 				player.vy = player.groundVy
 				player.y = oldY + player.vy
@@ -4004,6 +4236,7 @@ export function createLevel() {
 		player.platform = null
 		player.zip = null
 		player.rope = null
+		player.ladder = null
 		player.blink = 90
 		player.stomping = false
 	}
@@ -4021,6 +4254,14 @@ export function createLevel() {
 		music.playNote('crash', 'C4', 0.2, 0.8)
 		debris(e.x, e.y - 6, RAINBOW)
 		noteBurst(e.x, e.y - 8, 8)
+	}
+
+	/** The gold cape, put on: his cape gold, flying, for a while. */
+	function goldCape() {
+		player.flight = FLIGHT_TICKS
+		;['G4', 'C5', 'E5', 'G5', 'C6'].forEach((note, i) => music.playNote('bell', note, 0.14, 0.4, i * 0.06))
+		popup('FLY!', player.x, player.y - 50, art.GOLD_LIGHT)
+		noteBurst(player.x, player.y - 16, 12)
 	}
 
 	/** The rainbow plectrum, picked up: the power, and double time. */
@@ -4113,6 +4354,7 @@ export function createLevel() {
 	 * start, hearts full.
 	 */
 	function hurt(e: Enemy) {
+		player.flung = false
 		player.hearts--
 		player.hurt = HURT_TICKS
 		heartLost = 0
@@ -4121,7 +4363,7 @@ export function createLevel() {
 		music.playNote('square', 'A#2', 0.08, 0.18)
 		if (player.hearts <= 0) {
 			player.hearts = HEARTS
-			const home = dj.ON ? dj.START_AT.x : wx(PLAYER_START.x) // DJ: was wx(PLAYER_START.x)
+			const home = forest.ON ? forest.HOME : dj.ON ? dj.START_AT.x : wx(PLAYER_START.x) // DJ, FOREST: was wx(PLAYER_START.x)
 			dropIn(home, standingAt(home))
 			popup('ouch!', player.x, player.y + 70, art.RED)
 			return
@@ -4132,6 +4374,7 @@ export function createLevel() {
 		player.platform = null
 		player.zip = null
 		player.rope = null
+		player.ladder = null
 		player.stomping = false
 		player.jumps = 1
 		player.squash = 6
@@ -4251,6 +4494,71 @@ export function createLevel() {
 			// Let go of, a slack wire springs back up
 			if (z.sag > 0) z.dv -= jumped ? 3 : 1.5
 		}
+	}
+
+	// --- Ladders (FOREST) ---------------------------------------------------
+
+	/**
+	 * Gets on a ladder: up at it, from its foot or partway up it, in the air
+	 * or not; or down at its top, stood on what it's up to.
+	 */
+	function grabLadder(up: boolean, down: boolean) {
+		if (player.zip || player.rope || player.held || player.sling || player.pose === 'slide') return false
+		for (const l of ladders) {
+			if (Math.abs(player.x - l.x) > LADDER.reach) continue
+			const onIt = up && player.y > l.top + 2 && player.y <= l.bottom + 2
+			const atTop = down && !player.downHeld && player.platform && Math.abs(player.y - l.top) < 3
+			if (!onIt && !atTop) continue
+			player.ladder = l
+			if (atTop) player.y = l.top + 2
+			player.platform = null
+			player.vx = 0
+			player.vy = 0
+			player.jumps = 0
+			player.stomping = false
+			player.pose = 'stand'
+			player.jumpUntil = -1
+			return true
+		}
+		return false
+	}
+
+	/**
+	 * Climbing: up and down it, slowly, a foot up a rung and then the
+	 * other; off the top or the foot onto what's there. Left or right steps
+	 * off it, and with a jump, jumps off it.
+	 */
+	function climbLadder(left: boolean, right: boolean, up: boolean, down: boolean) {
+		const l = player.ladder
+		if (!l) return
+		const side = (right ? 1 : 0) - (left ? 1 : 0)
+		if (side !== 0) {
+			player.ladder = null
+			player.facing = side
+			player.jumps = 1
+			if (up && !player.upHeld) {
+				player.vy = jumpSpeed() * 0.85
+				player.vx = side * 2.5
+			} else {
+				player.vy = 0
+				player.vx = side * 1.4
+			}
+			return
+		}
+		player.x += (l.x - player.x) * 0.4
+		const step = (down ? LADDER.speed : 0) - (up ? LADDER.speed : 0)
+		player.y += step
+		player.vx = 0
+		player.vy = step
+		player.climbed += Math.abs(step)
+		// Off the top, or the foot, onto what's there
+		const end = player.y <= l.top ? l.top : player.y >= l.bottom ? l.bottom : null
+		if (end === null) return
+		player.y = end
+		player.ladder = null
+		const on = platforms.find((p) => !p.mover && player.x >= p.x && player.x <= p.x + p.w && Math.abs(topAt(p, player.x) - end) < 3)
+		if (on) land(on)
+		else player.jumps = 1
 	}
 
 	/** A rope's end, swinging, hung from where it is. */
@@ -4506,9 +4814,11 @@ export function createLevel() {
 		player.vy = 0
 		player.platform = p
 		player.jumps = 0
+		player.flung = false
+		player.rose = false
 		player.coyoteUntil = -1
 		p.hit = 0
-		if (speed > 2) player.squash = speed > 5 ? 8 : 4
+		if (speed > 2) player.squash = speed > 5 ? LAND_SQUASH.hard : LAND_SQUASH.soft
 		if (speed > 5) dust(player.x, player.y)
 		if (speed > HARD_LANDING) blink(BLINK_HARD)
 		// Jump pressed just before landing: off again straight away
@@ -4591,6 +4901,14 @@ export function createLevel() {
 			init: () => ({ id: 'beat-manager', type: 'logic', x: () => 0, y: () => 0, width: () => 0, height: () => 0 }),
 			onEnterFrame: () => {
 				tick++
+				// FOREST: its song from the top, once the level's in and on screen
+				if (forest.ON && tick === 2) music.startFromTop()
+				// FOREST: the view close in, for the story
+				if (forest.ON) {
+					const z = STORY.zoom
+					const c = zoom()
+					if (z.k !== c.k || z.fx !== c.fx || z.fy !== c.fy || z.u !== c.u) setZoom({ ...z })
+				}
 				speakerHit++
 				oldBeat(music.position(), music.isCollected)
 			},
@@ -4702,6 +5020,87 @@ export function createLevel() {
 		})
 	}
 
+	// FOREST: notes falling off the bar, and his heartbeat going up to it
+
+	/** A piece of the music bar, knocked off it, falling: a bit of a riff's block, or a drum hit. */
+	type BarBit = { x: number; y: number; w: number; colour: string; vx: number; vy: number; dot: boolean }
+	let barBits: BarBit[] = []
+
+	/** These parts, and this many drum hits, knocked off the bar: everything of them on it now pops up off it and falls away. */
+	function dropNotes(parts: RiffPart[], drums: number) {
+		const position = music.position()
+		const top = barTop()
+		const wasLost = new Set([...RIFF.values()].filter((r) => music.isLost(r.id)).map((r) => r.id))
+		const gone = music.lose(parts, drums)
+		const first = Math.max(0, Math.floor((position - SPEAKER_X / STEP_PX) / RIFF_STEPS))
+		const last = Math.floor((position + (VIEW.w - SPEAKER_X) / STEP_PX) / RIFF_STEPS)
+		const pop = () => ({ vx: (Math.random() - 0.5) * 1.6, vy: -2 - Math.random() * 3.5 })
+		for (let slot = first; slot <= last; slot++) {
+			const start = slot * RIFF_STEPS
+			for (const part of parts) {
+				const riff = music.riffAt(part, slot)
+				if (!music.isCollected(riff.id) || wasLost.has(riff.id)) continue
+				const x0 = Math.max(FADE_FROM, Math.round(barX(start, position)))
+				const x1 = Math.min(VIEW.w, Math.round(barX(start + RIFF_STEPS, position)) - 1)
+				for (let x = x0; x < x1; ) {
+					const w = Math.min(x1 - x, 5 + Math.floor(Math.random() * 8))
+					barBits.push({ x, y: top + riffY(riff.id), w, colour: art.PART_COLOUR[part], dot: false, ...pop() })
+					x += w + 1
+				}
+			}
+			for (const index of gone.drums) {
+				for (let step = start + DRUM_BEAT[index].step; step < start + RIFF_STEPS; step += 16) {
+					const x = Math.round(barX(step, position))
+					if (x > FADE_FROM && x < VIEW.w) barBits.push({ x, y: top + DRUMS_Y, w: 3, colour: art.PART_COLOUR.drums, dot: true, ...pop() })
+				}
+			}
+		}
+	}
+
+	function moveBits() {
+		for (const b of barBits) {
+			b.vy += 0.16
+			b.x += b.vx
+			b.y += b.vy
+		}
+		barBits = barBits.filter((b) => b.y < VIEW.h + 8)
+	}
+
+	function drawBits(ctx: CanvasRenderingContext2D) {
+		for (const b of barBits) {
+			const x = Math.round(b.x)
+			const y = Math.round(b.y)
+			ctx.fillStyle = art.INK
+			if (b.dot) {
+				ctx.fillRect(x - 1, y - 1, 3, 3)
+				ctx.fillStyle = b.colour
+				ctx.fillRect(x, y, 1, 1)
+				continue
+			}
+			ctx.fillRect(x, y - 2, b.w, 5)
+			ctx.fillStyle = b.colour
+			ctx.fillRect(x + 1, y - 1, Math.max(1, b.w - 2), 3)
+		}
+	}
+
+	/** A beat of Blip's heart, up from (x, y) in the world to the music bar: heard from when it lands. */
+	function restoreBeat(x: number, y: number) {
+		const flightSteps = ((TOKEN_POP + TOKEN_FLY) * TICK) / 1000 / music.STEP_SECONDS
+		const hit = music.heartHit(flightSteps + 1)
+		if (!hit) return
+		music.playNote('bell', 'E5', 0.05, 0.3)
+		launch({
+			x: x - Math.round(camera.x),
+			y: y - Math.round(camera.y),
+			to: () => ({ x: Math.min(VIEW.w - 6, barX(hit.step, music.position())), y: barTop() + DRUMS_Y }),
+			image: art.TOKEN,
+			flash: art.TOKEN_FLASH,
+			size: art.TOKEN_SIZE,
+			colours: ['#e8322e', '#ff8a6a', art.PAPER],
+			land: () => music.collectDrumHit(hit.index, hit.step),
+		})
+	}
+
 	function spark(x: number, y: number, speed: number, life: number, colours: string[]) {
 		const a = Math.random() * Math.PI * 2
 		const v = speed * (0.4 + Math.random() * 0.6)
@@ -4761,11 +5160,13 @@ export function createLevel() {
 			s.life--
 		}
 		sparks = sparks.filter((s) => s.life > 0)
+		moveBits() // FOREST
 	}
 
 	type ImageOf = (src: string) => { image: CanvasImageSource } | undefined
 
 	function drawFlights(ctx: CanvasRenderingContext2D, image: ImageOf) {
+		drawBits(ctx) // FOREST
 		for (const f of flights) {
 			const pose = flightPose(f)
 			// Flashes white as it's picked up
@@ -4862,6 +5263,7 @@ export function createLevel() {
 			if (startX > FADE_FROM) f(BAR_LINE, startX - 1, top + STAFF_TOP, 1, STAFF_GAP * 4 + 1)
 			for (const part of RIFF_PARTS) {
 				const riff = music.riffAt(part, slot)
+				if (music.isLost(riff.id)) continue // FOREST
 				// Heard from part way through, if it was collected as it went by
 				let from = start
 				while (from < end && !music.heardAt(riff.id, from)) from++
@@ -4873,7 +5275,7 @@ export function createLevel() {
 			// for kicks, snares and claps, small for cymbals
 			const drums = Math.max(start, Math.ceil(music.drumsFrom()))
 			for (let step = drums; step < end; step++) {
-				const hits = music.drumHitsAt(step)
+				const hits = music.drumHitsAt(step).filter((h) => !music.drumLost(h.index)) // FOREST: was without the filter
 				if (!hits.length) continue
 				const x = Math.round(barX(step, position))
 				if (x < FADE_FROM - 2 || x > VIEW.w + 2) continue
@@ -4883,7 +5285,18 @@ export function createLevel() {
 				const colour = fresh || played ? art.PAPER : art.PART_COLOUR.drums
 				const lift = played ? -1 : 0
 				ctx.globalAlpha = clamp((x - FADE_FROM) / FADE_OVER, 0, 1)
-				if (hits.some((h) => h.hit.accent)) {
+				if (hits.some((h) => h.hit.voice === 'heart')) {
+					// FOREST: Blip's heartbeat, a little heart
+					HEART_NOTE.forEach((row, j) => {
+						for (let i = -1; i <= row.length; i++) {
+							const on = row[i] === 'X'
+							const by = (a: number, b: number) => HEART_NOTE[b]?.[a] === 'X'
+							if (on) f(fresh || played ? art.PAPER : '#e8322e', x - 2 + i, y - 2 + j + lift, 1, 1)
+							else if (by(i - 1, j) || by(i + 1, j) || by(i, j - 1) || by(i, j + 1)) f(art.INK, x - 2 + i, y - 2 + j + lift, 1, 1)
+						}
+					})
+					for (let i = 0; i < 5; i++) if (HEART_NOTE[0][i] === 'X' || i === 2) f(art.INK, x - 2 + i, y - 3 + lift, 1, 1)
+				} else if (hits.some((h) => h.hit.accent)) {
 					f(art.INK, x - 2, y - 1 + lift, 5, 3)
 					f(art.INK, x - 1, y - 2 + lift, 3, 5)
 					f(colour, x - 1, y - 1 + lift, 3, 3)
@@ -4980,24 +5393,104 @@ export function createLevel() {
 					}
 				}
 
+				// The gold cape's running out: a gold bar under that, shrinking, flickering near the end
+				if (player.flight > 0 && (player.flight > FLIGHT_WARN || player.flight % 12 < 7)) {
+					const BAR = 3 * (art.HEART_SIZE.w + 2) - 2
+					const left = Math.ceil((BAR * player.flight) / FLIGHT_TICKS)
+					const y = player.power > 0 ? 28 : 22
+					ctx.fillStyle = art.INK
+					ctx.fillRect(4, y, left + 2, 5)
+					for (let x = 0; x < left; x++) {
+						ctx.fillStyle = (x + Math.floor(tick * 0.3)) % 8 === 0 ? art.GOLD_LIGHT : art.GOLD
+						ctx.fillRect(5 + x, y + 1, 1, 3)
+					}
+				}
+
 				// The keys, till he's been woken and a while after
 				if (!player.woken || tick < hintUntil) {
-					const hint = '< > MOVE    ^ JUMP TWICE    ↓ DUCK / SLIDE'
+					const hint = `< > MOVE    ^ ${player.caped ? 'JUMP TWICE' : 'JUMP'}    ↓ DUCK / SLIDE    P PAUSE` // FOREST: was always JUMP TWICE
 					art.drawText(ctx, hint, Math.round((VIEW.w - art.textWidth(hint)) / 2), 22, '#ffe9a8')
 				}
 
 				drawBar(ctx, image)
 				drawFlights(ctx, image)
+				if (forest.ON) STORY.drawOver(ctx) // FOREST
+				conversation.draw(ctx, VIEW.w, VIEW.h, Math.round(camera.x), Math.round(camera.y)) // FOREST
+				if (paused) drawPaused(ctx)
 			},
 		})
 	}
 
+	// --- Pausing ------------------------------------------------------------
+	// P or Esc pauses; tabbing away, or to another window, pauses too. Any
+	// key carries on, but not a modifier, or a shortcut such as coming back
+	// with Cmd+Tab. While a
+	// scene has a modal it doesn't tick, so the game stands still where it
+	// is: an empty one, its backdrop see-through (see `Game`), and the pause
+	// screen's drawn on the HUD. The music stops where it is too.
+
+	let paused = false
+	/** The keys let go: one let go while he was away would stay held. */
+	const letGo = () => {
+		for (const key of GAME_KEYS) if (Key.isDown(key)) window.dispatchEvent(new KeyboardEvent('keyup', { key }))
+	}
+	/** FOREST: the game held still while it's paused, or while there's a conversation; let go once neither. */
+	function hold() {
+		const held = paused || conversation.active()
+		if (held === !!scene.modal.get()) return
+		scene.modal.set(held ? <span /> : undefined)
+		letGo()
+	}
+	function pause(on: boolean) {
+		if (on === paused) return
+		paused = on
+		hold() // FOREST: was scene.modal.set(on ? <span /> : undefined)
+		music.pause(on)
+		// A key let go while he was away would stay held
+		if (on) letGo()
+	}
+	const onKey = (e: KeyboardEvent) => {
+		if (e.repeat || e.metaKey || e.ctrlKey || e.altKey || MODIFIERS.includes(e.key)) return
+		if (paused) pause(false)
+		else if (PAUSE_KEYS.includes(e.key)) pause(true)
+		else if (conversation.active()) {
+			// FOREST: on with the conversation; the key that ends it doesn't carry on into the game (a jump, say)
+			if (conversation.press()) setTimeout(letGo)
+			music.playNote('pluck', 'G5', 0.03, 0.08)
+		} else return
+		e.preventDefault()
+	}
+	const away = () => pause(true)
+	const hidden = () => document.hidden && pause(true)
+	window.addEventListener('keydown', onKey)
+	window.addEventListener('blur', away)
+	document.addEventListener('visibilitychange', hidden)
+	onCleanup(() => {
+		window.removeEventListener('keydown', onKey)
+		window.removeEventListener('blur', away)
+		document.removeEventListener('visibilitychange', hidden)
+		music.pause(false)
+	})
+
+	/** The pause screen: everything dimmed, and how to carry on. */
+	function drawPaused(ctx: CanvasRenderingContext2D) {
+		ctx.fillStyle = PAUSE_DIM
+		ctx.fillRect(0, 0, VIEW.w, VIEW.h)
+		const title = 'PAUSED'
+		art.drawText(ctx, title, Math.round((VIEW.w - art.textWidth(title, 3)) / 2), Math.round(VIEW.h / 2) - 16, '#ffe9a8', 3)
+		const how = 'PRESS ANY KEY TO CARRY ON'
+		art.drawText(ctx, how, Math.round((VIEW.w - art.textWidth(how)) / 2), Math.round(VIEW.h / 2) + 6)
+	}
+
 	// For poking at the game from the console while developing
 	if (import.meta.env.DEV) {
-		Object.assign(window, { silentIsland: { scene, player, platforms, enemies, music, camera, ziplines, ropes, slings, walls, ticks: () => tick } })
+		Object.assign(window, { silentIsland: { scene, player, platforms, enemies, music, camera, ziplines, ropes, slings, walls, conversation, ticks: () => tick } })
 	}
 	return scene
 }
+
+/** FOREST: the view close in on a point on the screen, and how far it's moved that point to the middle (see `story.ts`). */
+const [zoom, setZoom] = createSignal({ k: 1, fx: 0, fy: 0, u: 0 })
 
 export function Game() {
 	const scene = createLevel()
@@ -5005,6 +5498,14 @@ export function Game() {
 	const fit = () => Math.min(2, document.documentElement.clientWidth / VIEW.w)
 	const [scale, setScale] = createSignal(fit())
 	const resize = () => setScale(fit())
+	// FOREST: close in on a point, moved towards the middle
+	const closeIn = () => {
+		const z = zoom()
+		if (z.k === 1) return ''
+		const dx = z.fx + (VIEW.w / 2 - z.fx) * z.u
+		const dy = z.fy + (VIEW.h / 2 - z.fy) * z.u
+		return ` translate(${dx}px, ${dy}px) scale(${z.k}) translate(${-z.fx}px, ${-z.fy}px)`
+	}
 	window.addEventListener('resize', resize)
 	onCleanup(() => window.removeEventListener('resize', resize))
 	return (
@@ -5013,7 +5514,9 @@ export function Game() {
 				style={{
 					width: `${VIEW.w}px`,
 					height: `${VIEW.h}px`,
-					transform: `scale(${scale()})`,
+					transform: `scale(${scale()})${closeIn()}`,
+					// Paused, the game's own pause screen shows through the scene's modal
+					'--scoopjs-modal-backdrop': 'transparent',
 					'transform-origin': '0 0',
 				}}
 			>

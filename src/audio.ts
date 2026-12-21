@@ -28,8 +28,17 @@ export function loadSounds() {
 	)
 }
 
+/** Paused: the audio's held still, and a key pressed doesn't start it again. */
+let held = false
 const resume = () => {
-	if (context.state !== 'running') void context.resume()
+	if (!held && context.state !== 'running') void context.resume()
+}
+
+/** Holds the audio still while the game's paused, its clock and all, or lets it go again. */
+export function hold(on: boolean) {
+	held = on
+	if (on) void context.suspend()
+	else void context.resume()
 }
 window.addEventListener('keydown', resume)
 window.addEventListener('pointerdown', resume)

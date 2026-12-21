@@ -1,14 +1,27 @@
 /**
  * DEMO: instrument obstacles and platforms to try out, carrying on from the
  * end of the level, under a DEMO ZONE sign; the slingshot home is at their
- * end. With `?demo` in the URL, Blip starts at them.
+ * end. With `?demo` in the URL, Blip starts at them; with `?demo=plunger`,
+ * at the plunger mime; with `?demo=cape`, at the gold cape.
  *
  * To take them out: delete this folder, and the lines marked `// DEMO` in
  * game.tsx (and the second slingshot, `demos.SLINGSHOT_X`, from its list).
  *
  * First the mime, the bad guy, on his own stretch of ground: he creeps after
- * Blip, lunges and grabs him (jump to wriggle free before he throws him),
- * the music fading to static the nearer he is, and the world going grey in his hand.
+ * Blip, and lunges at him whenever he's in reach, his arm stretching out to
+ * him wherever he is, and grabs him (jump to wriggle free before he throws
+ * him), the music fading to static the nearer he is, and the world going
+ * grey and closing in round the edges, in dithered pixels, in his hand.
+ *
+ * Next to him, the plunger mime: she stands on one leg, sticks a plunger on
+ * Blip in reach and flings him off, hangs from a slab over the way and
+ * drops on him, and climbs a ledge's wall after him; hanging or climbing,
+ * she snatches him with her free plunger and throws him back, unhurt.
+ * Neither mime can touch Blip with the plectrum's power. Slide into either
+ * fast and it may go down like a rag doll, and get itself back up; mostly,
+ * and always if he's slow, it plants its feet wide and steps over him a
+ * foot at a time; up on his hands, the mime may hop up off them over him.
+ * Slam on either's head and it crumples, stunned 10 s.
  *
  * Then, left to right, each followed by a second take on it:
  * 1. Piano keys: a bridge of keys over a pit. Each plays its note as he
@@ -36,15 +49,51 @@
  * 11. Theremin: a pad that goes up, and its note, the nearer the antenna he is.
  * 12. Drum kit: bounce up it, drum to drum, to the crash cymbal.
  * 13. Accordions: three squeezing open and shut in turn, as lifts.
+ * 14. Gold cape: his cape gold, and as many jumps as he likes for a while,
+ *     to fly through organ pipes, as in Flappy Bird.
+ *     Grand organ: more pipes, closer, smaller gaps.
  */
 import { createController } from 'scoopjs'
 import * as art from '../art'
 import type { Platform } from '../game'
 import { STAGES, wx, wy } from '../level'
-import { aimArm, blendPose, CREEP_STEP, creeping, drawGrip, drawMime, HANDS, handOf, handWalking, holding, kickingUp, leaping, lunging, standing, steppingDown, walled, type MimePose, type StepKind } from '../mime'
+import {
+	aimArm,
+	ANKLES,
+	blendPose,
+	gettingUp,
+	CREEP_STEP,
+	creeping,
+	dazed,
+	drawGrip,
+	drawMime,
+	HANDS,
+	handOf,
+	handsAt,
+	handWalking,
+	headTopOf,
+	holding,
+	kickingUp,
+	leaping,
+	lunging,
+	MIME_FEET,
+	onGround,
+	ragdollOf,
+	shoulderOf,
+	standing,
+	steppingDown,
+	steppingOver,
+	steppingWide,
+	walled,
+	type MimePose,
+	type StepKind,
+} from '../mime'
 import * as music from '../music/music'
 import { STEPS_PER_BEAT } from '../music/song'
 import { glitch } from '../music/glitch'
+import { goldCape, organPipes } from './flight'
+import { drawStars, getOver, handsWatch, type GettingOver, KICK, slamOn, slideWatch, sliding, slippery, STUNNED, tripped, TRIPPED } from './knock'
+import { plank, plungerMime } from './plunger'
 
 /** Whether Blip starts at the demos: `?demo` in the URL. */
 export const START_THERE = typeof location !== 'undefined' && new URLSearchParams(location.search).has('demo')
@@ -62,8 +111,16 @@ export interface DemoPlayer {
 	hearts: number
 	stomping: boolean
 	safe: { x: number; y: number }
+	/** Ticks of the gold cape's power left. */
+	flight: number
+	/** Ticks of the rainbow plectrum's power left: nothing hurts him. */
+	power: number
 	/** In the mime's hand: where his feet are held, and how many times he's wriggled. */
 	held: { x: number; y: number; wriggles: number } | null
+	/** Flung: flying on, not slowing in the air, till he lands. */
+	flung: boolean
+	/** Standing up, crouched, or sliding along the ground. */
+	pose: 'stand' | 'crouch' | 'slide'
 }
 
 type Controller = ReturnType<typeof createController>
@@ -78,8 +135,12 @@ export interface DemoWorld {
 	addStage: (x: number, w: number, y: number) => Platform
 	/** A wall at x from top to bottom; 'right' stops him moving right into it. */
 	addWall: (x: number, top: number, bottom: number, blocks: 'right' | 'left') => void
+	/** A solid block in the air, its top left at (x, y): a top to stand on, walls each side, an underside to bump into. Not `drawn`, the demo draws it. */
+	addBlock: (x: number, w: number, y: number, depth: number, drawn?: boolean) => Platform
 	/** Hurt him as an enemy at x would. */
 	hurt: (fromX: number) => void
+	/** The gold cape's power: flying, for a while. */
+	goldCape: () => void
 	dust: (x: number, y: number) => void
 	shake: (ticks: number) => void
 	tick: () => number
@@ -1735,6 +1796,8 @@ const MIME_RUSH = { chance: 0.08, stalking: 0.22, far: 0.5, farFrom: 420, least:
  * ticks; and how many steps on them.
  */
 const MIME_HANDSTAND = { chance: 0.2, kick: 54, step: 44, down: 110, least: 2, most: 5 }
+/** Up on his hands, hopping up off them over Blip sliding under: how high, and how quick up and down, a tick. */
+const HAND_HOP = { up: 26, ease: 0.3 }
 /** How often his head twitches over, a tick, and how far, in radians; more often frozen. */
 const MIME_TWITCH = { chance: 1 / 150, frozen: 1 / 25, least: 0.3, most: 0.65 }
 /** How near Blip has to be, in front of him, for him to come creeping after him. */
@@ -1748,8 +1811,8 @@ const MIME_STALK = 300
  */
 const MIME_BOUND = { from: 520, chance: 0.3, least: 160, most: 420 }
 const MIME_GIANT = { after: 70, across: 2400, up: 700, down: 1200 }
-/** How near, for him to lunge. */
-const MIME_LUNGE = 118
+/** How near Blip's middle has to be to his shoulder, any way, for him to lunge: his arm stretches to him. */
+const MIME_LUNGE = 128
 /**
  * His leaps, off the end of his ground to the next he can get to: how far
  * across, up and down he'll go; how long he crouches first, in ticks; his
@@ -1790,8 +1853,14 @@ const SAME_GROUND = 14
 const LUNGE = { tell: 34, snatch: 9, out: 30, back: 40 }
 /** How far he skids forward, snatching. */
 const LUNGE_SKID = 26
-/** How near his palm has to come to Blip's middle to catch him. */
+/** How near his arm, out to his palm, has to come to Blip's middle to catch him. */
 const GRAB_REACH = 20
+/** Blip's middle, up from his feet. */
+const BLIP_MIDDLE = 23
+/** How high his front shoulder is, standing. */
+const SHOULDER_UP = -shoulderOf(standing(0)).y
+/** Caught, how long his arm takes to come back from where it caught Blip to holding him. */
+const CATCH_TICKS = 12
 /** How long he holds Blip before throwing him, in ticks, and how many jumps wriggle him free first. */
 const HOLD = { ticks: 210, wriggles: 6 }
 /** Where Blip's held, under the mime's palm: his middle in it. */
@@ -1823,6 +1892,52 @@ const NOTE_FLOAT = 8
 const STATIC = { far: 360, near: 50, most: 0.75 }
 /** How grey the world goes while he's got Blip, and how quickly it drains, and comes back, a tick. */
 const GREY = { most: 0.92, drain: 0.06, back: 0.025 }
+/**
+ * And the world closing in round the edges as it does, in square pixels:
+ * how dark the edges get, all grey; where the dark starts, and where it's
+ * darkest, out from the middle, of the way to the screen's corners; how far
+ * its middle's moved from the screen's over to Blip; how big its pixels are;
+ * how many shades of dark it has, dithered between; and how far its middle
+ * moves before it's drawn again.
+ */
+const VIGNETTE = { dark: 0.9, from: 0.45, to: 1, toBlip: 0.5, block: 2, shades: 16, step: 8 }
+/** Ordered dither: where in each 4 by 4 of its pixels a shade gives way to the next. */
+const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5].map((n) => (n + 0.5) / 16)
+/** The vignette, drawn small, a pixel to each of its big ones, and what it was drawn for. */
+let vignette: { canvas: HTMLCanvasElement; key: string } | undefined
+
+/**
+ * The vignette over a view `w` by `h`, its middle at (cx, cy), `k` of the way
+ * to as dark as it gets: small, a pixel to each of its big ones, black and
+ * see-through, shaded in steps, dithered between; only drawn again when
+ * it's changed.
+ */
+function vignetteFor(w: number, h: number, cx: number, cy: number, k: number) {
+	const { block, shades, from, to, dark, step } = VIGNETTE
+	const cols = Math.ceil(w / block)
+	const rows = Math.ceil(h / block)
+	const mx = (Math.round(cx / step) * step) / block
+	const my = (Math.round(cy / step) * step) / block
+	const level = Math.round(k * 24) / 24
+	const key = `${cols},${rows},${mx},${my},${level}`
+	if (vignette?.key === key) return vignette.canvas
+	const canvas = vignette?.canvas ?? document.createElement('canvas')
+	canvas.width = cols
+	canvas.height = rows
+	const g = canvas.getContext('2d') as CanvasRenderingContext2D
+	const image = g.createImageData(cols, rows)
+	const r = Math.hypot(cols, rows) / 2
+	for (let py = 0; py < rows; py++)
+		for (let px = 0; px < cols; px++) {
+			const e = clamp((Math.hypot(px - mx, py - my) / r - from) / (to - from), 0, 1)
+			const a = dark * level * e * e * (3 - 2 * e)
+			const shade = Math.min(shades, Math.floor(a * shades + BAYER[(py % 4) * 4 + (px % 4)]))
+			image.data[(py * cols + px) * 4 + 3] = Math.round((255 * shade) / shades)
+		}
+	g.putImageData(image, 0, 0)
+	vignette = { canvas, key }
+	return canvas
+}
 
 /** A note he's pulled out of the music bar: a gold quaver, its head bottom left. */
 const NOTE_ROWS = [
@@ -1886,15 +2001,19 @@ type MimeAct =
 	| { act: 'stand'; ticks: number }
 	| { act: 'creep'; ticks: number; dir: -1 | 1; kind: StepKind; prog: number; freezeAt: number; freeze: number; speed: number }
 	| { act: 'glass'; ticks: number }
-	| { act: 'lunge'; ticks: number; from: number; reach: number; skid: number; ends: [number, number] }
+	| { act: 'lunge'; ticks: number; from: number; skid: number; ends: [number, number]; aim: { x: number; y: number } }
 	| { act: 'hold'; ticks: number }
 	| { act: 'stagger'; ticks: number }
 	| { act: 'throw'; ticks: number }
-	| { act: 'hands'; ticks: number; phase: 'kick' | 'walk' | 'down'; steps: number }
+	| { act: 'hands'; ticks: number; phase: 'kick' | 'walk' | 'down'; steps: number; hop?: number }
 	| { act: 'leap'; ticks: number; phase: 'crouch' | 'air'; from: { x: number; y: number }; to: { x: number; y: number; p: Platform }; air: number; vx: number; vy: number; miss: number; crouch: number; off: number }
 	| { act: 'fall'; ticks: number; vx: number; vy: number }
 	| { act: 'reach'; ticks: number; phase: 'aim' | 'shoot' | 'grab' | 'pull'; from: { x: number; y: number }; to: { x: number; y: number; p: Platform }; edge: { x: number; y: number }; shoot: number; pull: number; lift: number }
 	| { act: 'pluck'; ticks: number; phase: 'kneel' | 'call' | 'lift' | 'look' | 'throw'; note?: MimeNote }
+	| { act: 'tripped'; ticks: number; rag: MimeRag; last?: MimePose }
+	| { act: 'stunned'; ticks: number; rag: MimeRag; last?: MimePose }
+	| ({ act: 'stepOver'; ticks: number } & GettingOver)
+type MimeRag = ReturnType<typeof ragdollOf>
 
 /**
  * The mime, the bad guy: creeping about in long, slow side steps, silent,
@@ -1905,10 +2024,14 @@ type MimeAct =
  * hands, walking on them, and coming down. Come near and he creeps after
  * Blip, and keeps after him wherever he goes, leaping gaps and up and down
  * ledges, riding moving platforms and leaping off ones about to go; sinks and lunges, and snatches him up if his
- * hand gets him; jump and jump to wriggle free before he throws him. Where
- * he can't follow, he's in his glass box. Now and then he pulls a note out
+ * hand gets him; jump and jump to wriggle free before he throws him. Slide
+ * into him fast and he may be tripped, and has to pick himself up; mostly,
+ * and always if Blip's slow, he steps over him a foot at a time; up on his
+ * hands, he may hop up off them over him, or be toppled, however slow. Slam down on his head and he's stunned. Where he can't
+ * follow, he's in his glass box. Now and then he pulls a note out
  * of the music bar and throws it somewhere near. The nearer him, the
- * quieter the music; in his hand, the world goes grey.
+ * quieter the music; in his hand, the world goes grey, and dark round the
+ * edges.
  */
 function mimePreview(world: DemoWorld, x0: number) {
 	const pl = world.player
@@ -1919,11 +2042,17 @@ function mimePreview(world: DemoWorld, x0: number) {
 	let facing: -1 | 1 = 1
 	let state: MimeAct = { act: 'stand', ticks: 0 }
 	let cooldown = 0
+	/** Him keeping an eye out for Blip sliding at him: caught out, or getting over him. */
+	const slideInto = slideWatch()
+	/** And up on his hands: toppled, or hopping up off them over him. */
+	const onHands = handsWatch()
 	let pose: MimePose = standing(0)
 	/** Where he's drawn: his planted feet, or skidding in a lunge. */
 	let drawX = x
 	/** After Blip, wherever he goes, for good. */
 	let chasing = false
+	/** Where he caught Blip, his arm out: to come back from to holding him. */
+	let caughtFrom: MimePose | undefined
 	const towards = () => (pl.x > x ? 1 : -1)
 	const ahead = () => Math.abs(pl.x - x)
 	/** Blip not far above or below him: somewhere he could be got at. */
@@ -2091,23 +2220,29 @@ function mimePreview(world: DemoWorld, x0: number) {
 		go({ act: 'pluck', ticks: 0, phase: 'kneel' })
 		return true
 	}
-	const lunge = () => go({ act: 'lunge', ticks: 0, from: x, reach: 1, skid: LUNGE_SKID, ends: [x - room(-1, 60), x + room(1, 60)] })
-	/** How far to reach, and to skid, for his palm to land on Blip where he is now. */
-	function aim() {
-		let best = { reach: 1, skid: LUNGE_SKID, miss: Infinity }
-		for (let reach = 0.3; reach <= 1.001; reach += 0.05) {
-			const hand = handOf(lunging(reach, 0), facing)
-			const skid = clamp((pl.x - (x + hand.x)) * facing, -LUNGE_SKID, LUNGE_SKID)
-			const miss = Math.hypot(x + facing * skid + hand.x - pl.x, y + hand.y - (pl.y - 23))
-			if (miss < best.miss - 1) best = { reach, skid, miss }
-		}
-		return best
+	const lunge = () => go({ act: 'lunge', ticks: 0, from: x, skid: 0, ends: [x - room(-1, 60), x + room(1, 60)], aim: blipFrom() })
+	/** Blip's middle from his feet, as he's drawn, facing left. */
+	const blipFrom = () => ({ x: (x - pl.x) * facing, y: pl.y - BLIP_MIDDLE - y })
+	/** Blip somewhere his arm can stretch to, any way from his shoulder, and him ready to lunge. */
+	const inReach = () => cooldown === 0 && !pl.held && pl.hurt === 0 && pl.power === 0 && !slippery(pl) && Math.hypot(pl.x - x, pl.y - BLIP_MIDDLE - (y - SHOULDER_UP)) < MIME_LUNGE
+	/** Whether his arm, from his shoulder out to his palm, is on Blip's middle. */
+	function armOnBlip() {
+		const s = shoulderOf(pose, facing)
+		const h = handOf(pose, facing)
+		const ax = x + s.x
+		const ay = y + s.y
+		const dx = h.x - s.x
+		const dy = h.y - s.y
+		const bx = pl.x - ax
+		const by = pl.y - BLIP_MIDDLE - ay
+		const k = clamp((bx * dx + by * dy) / (dx * dx + dy * dy || 1), 0, 1)
+		return Math.hypot(bx - dx * k, by - dy * k) < GRAB_REACH
 	}
 	/** What to do next, standing. */
 	function decide() {
 		const near = ahead() < MIME_STALK && level()
 		if (near) chasing = true
-		if (near && cooldown === 0 && ahead() < MIME_LUNGE) return lunge()
+		if (near && inReach()) return lunge()
 		if (chasing) {
 			facing = towards()
 			if (canStep(facing)) return (near && handstand()) || bound() || go(step(facing))
@@ -2173,6 +2308,101 @@ function mimePreview(world: DemoWorld, x0: number) {
 	const busy = () => state.act === 'hold' || state.act === 'stagger' || state.act === 'throw'
 	const airborne = () => (state.act === 'leap' && state.phase === 'air') || (state.act === 'reach' && state.phase === 'pull') || state.act === 'fall'
 
+	// --- Knocked about ---------------------------------------------------------------
+
+	/** Tripped, or stunned: no getting at Blip. */
+	const knocked = () => state.act === 'tripped' || state.act === 'stunned'
+	/** On his feet on the ground, for Blip to trip him up, or slam on his head: not on his hands, in the air, or with Blip in his hand. */
+	function standingUp() {
+		switch (state.act) {
+			case 'stand':
+			case 'creep':
+			case 'glass':
+			case 'lunge':
+			case 'pluck':
+			case 'stagger':
+			case 'stepOver':
+				return true
+			case 'leap':
+				return state.phase === 'crouch'
+			case 'reach':
+				return state.phase === 'aim'
+			case 'stunned':
+				return state.ticks >= STUNNED.crumpled + STUNNED.up
+			default:
+				return false
+		}
+	}
+	/** Knocked out of what he was at: a note he had dropped where he is; down out of any crouch. */
+	function dropEverything() {
+		if (state.act === 'pluck' && state.note) {
+			state.note.phase = 'lying'
+			state.note.ticks = 0
+			state.note.y = y - NOTE_FLOAT
+		}
+		low = lowTo = 0
+		x = drawX
+	}
+	/** Blip's slid into him, fast: his feet swept on out from under him, and down he goes, a rag doll. Up on his hands, it's them. */
+	function trip(onHands = false) {
+		dropEverything()
+		const rag = ragdollOf(pose, floorAt)
+		// Which way Blip's going, as he's drawn: his feet (or hands) that way, his top the other
+		const dir = -facing * Math.sign(pl.vx || facing)
+		const [a, b] = onHands ? (['L', 'R'] as const).map((s) => [`forearm${s}`, `glove${s}`, `glove${s}*`]) : (['L', 'R'] as const).map((s) => [`shin${s}`, `shoe${s}`, `shoe${s}*`])
+		rag.push(dir * KICK.feet * (1 + KICK.uneven), -KICK.up, a)
+		rag.push(dir * KICK.feet * (1 - KICK.uneven), -KICK.up * (1 - KICK.uneven), b)
+		// Up on his hands, his legs over the other way, and his body out from under them: over he goes, not onto his head
+		if (onHands) {
+			rag.push(-dir * KICK.legs, 0, ['shinL', 'shinR', 'shoeL', 'shoeR', 'shoeL*', 'shoeR*'])
+			rag.push(dir * KICK.body, 0, ['body', 'head', 'beret', 'beret*'])
+		}
+		else rag.push(-dir * KICK.top, 0, ['body', 'head', 'beret', 'beret*'])
+		tripped(world, x, y)
+		go({ act: 'tripped', ticks: 0, rag })
+	}
+	/** Blip's slammed down on his head: crumpling in a heap, a rag doll, his head driven down into his shoulders. */
+	function stun() {
+		dropEverything()
+		const rag = ragdollOf(pose, floorAt)
+		rag.push(0, KICK.head, ['head', 'beret', 'beret*'])
+		rag.push(0, KICK.body, ['body'])
+		rag.push(-KICK.knees, 0, ['shinL', 'shinR'])
+		go({ act: 'stunned', ticks: 0, rag })
+	}
+	/** Getting up from where he lies: he's where his middle's got to, if that's on his ground. */
+	function getUp(lying: MimePose) {
+		const to = x - facing * (lying.x ?? 0)
+		if (Math.abs(to - x) > 1 && walkable(to)) {
+			const was = y
+			x = drawX = to
+			plant()
+			// Lying where he lay, however high his ground is there
+			return { ...lying, x: 0, y: (lying.y ?? 0) - (y - was) }
+		}
+		return lying
+	}
+	/** Where one of his feet is, standing. */
+	const footAt = (side: 'L' | 'R') => x - facing * (ANKLES[side][0] - MIME_FEET.x)
+	/** How far the ground is below his floor at x on his PSD's canvas, drawn as he is: on his ground or any he could step on to; none, if none. */
+	function groundUnder(rx: number) {
+		const at = drawX - facing * (rx - MIME_FEET.x)
+		const p = walkable(at)
+		const d = p ? world.topAt(p, at) - y : 0
+		return Math.abs(d) < 0.5 ? 0 : d
+	}
+	/** Where the floor is, for his rag doll, at x on his PSD's canvas: his ground, up and down. */
+	const floorAt = (rx: number) => MIME_FEET.y + groundUnder(rx)
+	/** How much his feet go down on the ground under them, not flat: all of the way, on his feet; none, in the air, or a rag doll; on the way back up from one, more and more. */
+	function fitted() {
+		if (airborne()) return 0
+		if (state.act === 'tripped') return clamp((state.ticks - TRIPPED.ticks) / TRIPPED.up, 0, 1)
+		if (state.act === 'stunned') return clamp((state.ticks - STUNNED.crumpled) / STUNNED.up, 0, 1)
+		return 1
+	}
+	/** Where the top of his head is, and whether to draw stars round it. */
+	let stars: { x: number; y: number; fade: number } | undefined
+
 	function onEnterFrame() {
 		const t = world.tick()
 		state.ticks++
@@ -2192,7 +2422,7 @@ function mimePreview(world: DemoWorld, x0: number) {
 			}
 			// His ground gone from under him: down he goes. Going soon: off it
 			if (!world.platforms.includes(ground) && !busy()) fall()
-			else if (ground.leaving !== undefined && ground.leaving <= MIME_LEAVE.react && !busy()) {
+			else if (ground.leaving !== undefined && ground.leaving <= MIME_LEAVE.react && !busy() && !knocked()) {
 				// Crouching to leap already: up and away before it goes
 				if (state.act === 'leap') state.crouch = Math.min(state.crouch, state.ticks + Math.max(1, ground.leaving - 2))
 				else escape()
@@ -2217,6 +2447,30 @@ function mimePreview(world: DemoWorld, x0: number) {
 				twitchFor = 8 + Math.round(Math.random() * 22)
 			}
 		}
+		// Slid into fast, tripped up; or he steps over Blip; slammed on the head, stunned
+		const seen = slideInto(pl, drawX, y)
+		if (standingUp() && !airborne()) {
+			const top = headTopOf(pose, facing)
+			const slid = seen
+			if (slamOn(world, drawX + top.x, y + top.y, 16)) stun()
+			else if (slid === 'trip') trip()
+			else if (slid === 'over' && state.act !== 'stepOver' && state.act !== 'stunned') {
+				dropEverything()
+				go({ act: 'stepOver', ticks: 0, lift: { L: 0, R: 0 }, spread: 0 })
+			}
+		}
+		// Up on his hands, he can't step over Blip sliding into them: he hops up off them over him, or over he goes
+		else if (state.act === 'hands') {
+			const hands = handsAt(pose, facing)
+			const call = onHands(pl, drawX + hands.x, hands.apart, y)
+			if (call === 'trip') trip(true)
+			else state.hop = clamp((state.hop ?? 0) + (call === 'hop' ? HAND_HOP.ease : -HAND_HOP.ease), 0, 1)
+		}
+		// Blip in reach, wherever he is, up in the air or not: the lunge, whatever he's at
+		if (inReach() && ((state.act === 'stand' && state.ticks >= 0) || state.act === 'glass' || (state.act === 'creep' && state.prog < 0.2))) {
+			chasing = true
+			lunge()
+		}
 		switch (state.act) {
 			case 'stand': {
 				pose = standing(t, low)
@@ -2240,7 +2494,7 @@ function mimePreview(world: DemoWorld, x0: number) {
 				}
 				if (stuck && state.ticks > 200 && pluck()) break
 				if (state.ticks > 90 && !stuck) go({ act: 'stand', ticks: 0 })
-				else if (ahead() < MIME_LUNGE && level() && cooldown === 0) lunge()
+				else if (inReach()) lunge()
 				break
 			}
 			case 'creep': {
@@ -2263,7 +2517,7 @@ function mimePreview(world: DemoWorld, x0: number) {
 					pose = creeping(0, t, next.act === 'creep' ? next.kind : 'reach', low)
 					if (ahead() < MIME_STALK && level()) chasing = true
 					// Blip in reach: no more steps, the lunge
-					if (ahead() < MIME_LUNGE && level() && cooldown === 0 && towards() === facing) lunge()
+					if (inReach() && towards() === facing) lunge()
 					else if (chasing && towards() !== facing) go({ act: 'stand', ticks: 10 })
 					else if (!chasing && pluck()) break
 					else if (handstand()) break
@@ -2400,6 +2654,9 @@ function mimePreview(world: DemoWorld, x0: number) {
 			}
 			case 'hands': {
 				const H = MIME_HANDSTAND
+				// Hopped up off his hands, he's going nowhere till he's down on them again
+				const hop = smooth(state.hop ?? 0)
+				if (hop > 0) state.ticks = Math.max(0, state.ticks - 1)
 				if (state.phase === 'kick') {
 					// Over onto his hands
 					const k = state.ticks / H.kick
@@ -2437,6 +2694,9 @@ function mimePreview(world: DemoWorld, x0: number) {
 						go({ act: 'stand', ticks: 0 })
 					}
 				}
+				// Up off his hands over Blip, and down on them again
+				if (state.act === 'hands' && hop > 0) pose = { ...pose, y: (pose.y ?? 0) - Math.round(HAND_HOP.up * hop) }
+				if (state.act === 'hands' && hop > 0 && (state.hop ?? 0) <= HAND_HOP.ease) world.dust(drawX + handsAt(pose, facing).x, y)
 				break
 			}
 			case 'pluck': {
@@ -2521,38 +2781,37 @@ function mimePreview(world: DemoWorld, x0: number) {
 			case 'lunge': {
 				const { tell, snatch, out, back } = LUNGE
 				const k = state.ticks
-				// Winding up, sunk and his hand drawn back, then the snatch, at where Blip is
-				let reach: number
-				let cock = 0
+				// Winding up, sunk and his hand drawn back; then the snatch, his arm
+				// stretching out at wherever Blip is, up, down or right by him; held
+				// out there; and back
+				const into = smooth((k - tell) / snatch)
 				if (k < tell) {
 					facing = towards()
-					reach = 0
-					cock = k / tell
-				} else if (k < tell + snatch) {
-					if (k === tell) Object.assign(state, aim())
-					reach = ((k - tell) / snatch) * state.reach
-					cock = 1
-				} else if (k < tell + snatch + out) reach = state.reach
-				else reach = state.reach * Math.max(0, 1 - (k - tell - snatch - out) / back)
-				pose = lunging(reach, t, cock, low)
+					pose = lunging(0, t, k / tell, low)
+				} else if (k < tell + snatch + out) {
+					// He follows Blip with it through the snatch, then it stays put
+					if (k < tell + snatch) state.aim = blipFrom()
+					const aimed = aimArm(lunging(0.6 * into, t, 1 - into, low), state.aim.x, state.aim.y, into)
+					pose = { ...blendPose(lunging(0, t, 1, low), aimed, into), stretch: aimed.stretch }
+				} else {
+					const e = smooth((k - tell - snatch - out) / back)
+					pose = blendPose(aimArm(lunging(0.6, t), state.aim.x, state.aim.y, 1 - e), lunging(0, t), e)
+				}
 				// Sprung up out of any crouch by the end of the snatch
 				if (k === tell + snatch) low = lowTo = 0
-				// He skids in the snatch, and stays where he ends up, on his ground
-				const skid = state.skid * Math.min(1, Math.max(0, (k - tell) / snatch))
-				x = clamp(state.from + facing * skid, state.ends[0], state.ends[1])
+				// He skids on at him, if he's far, in the snatch, and stays where he ends up, on his ground
+				if (k === tell) state.skid = clamp((pl.x - x) * facing - MIME_LUNGE / 2, 0, LUNGE_SKID)
+				x = clamp(state.from + facing * state.skid * into, state.ends[0], state.ends[1])
 				drawX = x
 				if (k === tell) music.playNote('sub', 'C2', 0.2, 0.2)
-				if (k >= tell && k < tell + snatch + out && !pl.held && pl.hurt === 0) {
+				if (k >= tell && k < tell + snatch + out && !pl.held && pl.hurt === 0 && pl.power === 0 && !sliding(pl) && armOnBlip()) {
 					const hand = handOf(pose, facing)
-					const hx = x + hand.x
-					const hy = y + hand.y
-					if (Math.hypot(pl.x - hx, pl.y - 23 - hy) < GRAB_REACH) {
-						pl.held = { x: hx, y: hy + HELD_DROP, wriggles: 0 }
-						low = lowTo = 0
-						world.shake(6)
-						go({ act: 'hold', ticks: 0 })
-						break
-					}
+					pl.held = { x: x + hand.x, y: y + hand.y + HELD_DROP, wriggles: 0 }
+					caughtFrom = pose
+					low = lowTo = 0
+					world.shake(6)
+					go({ act: 'hold', ticks: 0 })
+					break
 				}
 				if (k >= tell + snatch + out + back) {
 					cooldown = COOLDOWN_TICKS
@@ -2569,6 +2828,7 @@ function mimePreview(world: DemoWorld, x0: number) {
 				// Lifting him up beside his face, shaking him, harder as he wriggles
 				const up = Math.min(1, state.ticks / 24)
 				pose = holding(up, t * (1 + held.wriggles * 0.25))
+				if (caughtFrom && state.ticks < CATCH_TICKS) pose = blendPose(caughtFrom, pose, smooth(state.ticks / CATCH_TICKS))
 				const hand = handOf(pose, facing)
 				held.x = x + hand.x
 				held.y = y + hand.y + HELD_DROP
@@ -2602,11 +2862,59 @@ function mimePreview(world: DemoWorld, x0: number) {
 					if (pl.hearts < hearts) {
 						pl.vx = facing * 5.5
 						pl.vy = -6.5
+						pl.flung = true
 					}
 					world.shake(10)
 				}
 				if (state.ticks >= THROW.ticks) {
 					cooldown = COOLDOWN_TICKS
+					go({ act: 'stand', ticks: 0 })
+				}
+				break
+			}
+			case 'stepOver': {
+				// Feet out wide; then a foot at a time up off the floor while Blip's going under it, down again once he's by it; and together again
+				const O = state
+				const wide = steppingWide(O.spread)
+				const done = getOver(O, pl, { L: x - facing * (wide.L - MIME_FEET.x), R: x - facing * (wide.R - MIME_FEET.x) }, y, seen === 'over', O.ticks)
+				pose = steppingOver(O.lift.L, O.lift.R, t, O.spread)
+				if (done) {
+					world.dust(x, y)
+					go({ act: 'stand', ticks: 0 })
+				}
+				break
+			}
+			case 'tripped': {
+				// Down like a rag doll, lying there; then back up on his feet
+				const T = state
+				if (T.ticks < TRIPPED.ticks) {
+					T.rag.step()
+					pose = T.rag.pose()
+					if (T.ticks === 14) world.dust(x + facing * 20, y)
+				} else {
+					T.last ??= getUp(pose)
+					pose = gettingUp(T.last, (T.ticks - TRIPPED.ticks) / TRIPPED.up, t, standing(t))
+					if (T.ticks >= TRIPPED.ticks + TRIPPED.up) {
+						cooldown = Math.max(cooldown, 40)
+						go({ act: 'stand', ticks: 0 })
+					}
+				}
+				break
+			}
+			case 'stunned': {
+				// Crumpled in a heap; up, swaying, dazed; and coming round
+				const S = state
+				const { ticks: all, crumpled, up, round } = STUNNED
+				if (S.ticks < crumpled) {
+					S.rag.step()
+					pose = S.rag.pose()
+				} else if (S.ticks < crumpled + up) {
+					S.last ??= getUp(pose)
+					pose = gettingUp(S.last, (S.ticks - crumpled) / up, t, dazed(t))
+				} else if (S.ticks < all) pose = dazed(t)
+				else pose = blendPose(dazed(t), standing(t), smooth((S.ticks - all) / round))
+				if (S.ticks >= all + round) {
+					cooldown = Math.max(cooldown, 40)
 					go({ act: 'stand', ticks: 0 })
 				}
 				break
@@ -2629,6 +2937,23 @@ function mimePreview(world: DemoWorld, x0: number) {
 		if (twitch && (state.act === 'creep' || state.act === 'stand' || state.act === 'glass')) {
 			pose = { ...pose, angles: { ...pose.angles, head: (pose.angles.head ?? 0) + twitch, beret: (pose.angles.beret ?? 0) - twitch * 0.4 } }
 		}
+		// Up and down a slope, or where his ground meets ground a little higher or lower: his feet down on it, each where it is
+		const fit = fitted()
+		if (fit > 0) {
+			const on = onGround(pose, groundUnder)
+			pose = fit < 1 ? blendPose(pose, on, fit) : on
+		}
+		// Blip in his hand where it's drawn, fitted to the ground and all, so his fingers close round him
+		if (pl.held && gripping() === GRIP_ROUND.blip) {
+			const hand = handOf(pose, facing)
+			pl.held.x = drawX + hand.x
+			pl.held.y = y + hand.y + HELD_DROP
+		}
+		// Stars round his head, stunned
+		if (state.act === 'stunned') {
+			const top = headTopOf(pose, facing)
+			stars = { x: drawX + top.x, y: y + top.y, fade: clamp((state.ticks - STUNNED.ticks + 120) / 120, 0, 1) }
+		} else stars = undefined
 		moveNotes()
 		// Round him, and his arm if it's out
 		const out = state.act === 'reach' && state.phase !== 'aim' ? state.edge : { x: drawX, y }
@@ -2654,7 +2979,14 @@ function mimePreview(world: DemoWorld, x0: number) {
 		return gripping() > 0 || (state.act === 'reach' && (state.phase === 'grab' || state.phase === 'pull'))
 	}
 	const box = { x: 0, y: 0, w: 360, h: 260 }
-	const mime = piece('mime', box, onEnterFrame, (ctx, ox, oy) => drawMime(ctx, drawX - ox, y - oy, pose, facing, fist()), 'enemy')
+	/** Him and his stars; in front of Blip, but behind him once he's got him in his hand. */
+	const drawn = (ctx: CanvasRenderingContext2D, ox: number, oy: number) => {
+		drawMime(ctx, drawX - ox, y - oy, pose, facing, fist())
+		if (stars) drawStars(ctx, stars.x - ox, stars.y - oy, world.tick(), stars.fade)
+	}
+	const holdingBlip = () => !!pl.held && gripping() === GRIP_ROUND.blip
+	const mime = piece('mime', box, onEnterFrame, (ctx, ox, oy) => !holdingBlip() && drawn(ctx, ox, oy), 'mime')
+	const behind = piece('mime-behind', box, () => {}, (ctx, ox, oy) => holdingBlip() && drawn(ctx, ox, oy), 'enemy')
 	// Over everything, Blip and the music bar too: his notes, and his fingers' ends over what he's holding
 	const over = createController({
 		init: () => ({ id: 'demo-mime-over', type: 'hud', x: () => 0, y: () => 0, width: () => world.view().w, height: () => world.view().h, parallax: () => 0 }),
@@ -2676,7 +3008,7 @@ function mimePreview(world: DemoWorld, x0: number) {
 			if (round) drawGrip(ctx, drawX - v.x, y - v.y, pose, facing, round)
 		},
 	})
-	// The world, drained of colour while he's got Blip: everything under Blip goes grey
+	// The world, drained of colour while he's got Blip: everything under Blip goes grey, and dark round the edges
 	const drain = createController({
 		init: () => ({
 			id: 'demo-mime-grey',
@@ -2693,9 +3025,19 @@ function mimePreview(world: DemoWorld, x0: number) {
 			ctx.globalAlpha = grey
 			ctx.fillStyle = '#808080'
 			ctx.fillRect(0, 0, v.w, v.h)
+			// Closing in round him, in square pixels
+			ctx.globalCompositeOperation = 'source-over'
+			ctx.globalAlpha = 1
+			const cx = v.w / 2 + (pl.x - v.x - v.w / 2) * VIGNETTE.toBlip
+			const cy = v.h / 2 + (pl.y - BLIP_MIDDLE - v.y - v.h / 2) * VIGNETTE.toBlip
+			const dark = vignetteFor(v.w, v.h, cx, cy, grey / GREY.most)
+			const smoothing = ctx.imageSmoothingEnabled
+			ctx.imageSmoothingEnabled = false
+			ctx.drawImage(dark, 0, 0, dark.width * VIGNETTE.block, dark.height * VIGNETTE.block)
+			ctx.imageSmoothingEnabled = smoothing
 		},
 	})
-	return [mime, over, drain]
+	return [mime, behind, over, drain]
 }
 
 // --- The strip, laid out left to right -------------------------------------------------
@@ -2733,6 +3075,33 @@ const DEMO_SIGN = ground(260) + 110
 	const x = ground(360)
 	signs.push({ id: 'mime', text: 'THE MIME', x: x - 40 })
 	pieces.push((world) => mimePreview(world, x))
+}
+
+/** Where Blip can start, by name: `?demo=plunger`, at the plunger mime; `?demo=cape`, at the gold cape. */
+const STARTS: Record<string, number> = {}
+
+// The plunger mime, next to him: a walk under a slab she hangs from and drops off, and planks up to a high ledge, its wall for her to climb
+{
+	const x = ground(200)
+	STARTS.plunger = x + 20
+	const walk = ground(560)
+	ground(200, GY - 220)
+	const end = ground(150)
+	signs.push({ id: 'plunger', text: 'THE PLUNGER MIME', x: x + 40 })
+	const slab = { x: walk + 30, w: 280, y: GY - 214, depth: 25 }
+	pieces.push((world) => {
+		world.addBlock(slab.x, slab.w, slab.y, slab.depth)
+		return [
+			plank(world, 'plunger-plank-a', walk + 380, GY - 56, 40),
+			plank(world, 'plunger-plank-b', walk + 440, GY - 112, 40),
+			plank(world, 'plunger-plank-c', walk + 495, GY - 168, 40),
+			...plungerMime(world, {
+				x: slab.x + slab.w / 2,
+				ceilings: [{ left: slab.x, right: slab.x + slab.w, y: slab.y + slab.depth }],
+				range: { left: x, right: end + 150 },
+			}),
+		]
+	})
 }
 
 // 1. Piano keys, then scale stairs
@@ -2854,6 +3223,31 @@ ground(140, GY - 200)
 stop(150)
 pit(430, 'accordions', 'ACCORDIONS', (world, x) => accordions(world, x))
 
+// 14. The gold cape, and organ pipes to fly through in it; then a harder run, with another
+{
+	const x = stop(240)
+	STARTS.cape = x + 20
+	signs.push({ id: 'gold-cape', text: 'GOLD CAPE', x: x + 50 })
+	pieces.push((world) => goldCape(world, x + 160, GY - 26))
+}
+pit(700, 'organ', 'ORGAN PIPES', (world, x) =>
+	organPipes(world, 'organ', x, { w: 700, first: 80, every: 120, gaps: [90, 150, 70, 160, 100], gap: 96, notes: ['C5', 'E5', 'G5', 'E5', 'C6'] }),
+)
+{
+	const x = stop(170)
+	pieces.push((world) => goldCape(world, x + 110, GY - 26))
+}
+pit(880, 'grand-organ', 'GRAND ORGAN', (world, x) =>
+	organPipes(world, 'grand-organ', x, {
+		w: 880,
+		first: 70,
+		every: 92,
+		gaps: [120, 60, 170, 80, 165, 55, 140, 100],
+		gap: 82,
+		notes: ['A4', 'C5', 'E5', 'A5', 'G5', 'E5', 'D5', 'A5'],
+	}),
+)
+
 // Up on the last ledge, the end, the friend, and the slingshot home
 const FINAL = { x: ground(300, GY - 60), y: GY - 60 }
 perches.push({ x: FINAL.x + 110, y: FINAL.y, say: 'YOU DID IT!' })
@@ -2861,8 +3255,9 @@ signs.push({ id: 'end', text: 'END OF DEMOS', x: FINAL.x + 50, y: FINAL.y })
 /** Where the slingshot stands, its middle: at the end of everything. */
 export const SLINGSHOT_X = FINAL.x + 200
 
-/** Where Blip starts, with `?demo`: just short of the sign. */
-export const START_AT = { x: DEMO_SIGN - 60, y: GY }
+/** Where Blip starts, with `?demo`: just short of the sign; or where it names, from STARTS. */
+const START_NAME = typeof location !== 'undefined' ? (new URLSearchParams(location.search).get('demo') ?? '') : ''
+export const START_AT = { x: STARTS[START_NAME] ?? DEMO_SIGN - 60, y: GY }
 /** How far the world goes, with the demos. */
 export const END = at + 120
 

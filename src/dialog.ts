@@ -31,9 +31,12 @@ export interface Talker {
 	showing(): { rows: string[]; shown: number; age: number } | null
 	/** Says this now, cutting off whatever it was saying; its other lines carry on after. */
 	say(text: string): void
+	/** From now on it says these instead, from the first, once it's done with what it's saying. */
+	setLines(lines: string[]): void
 }
 
 export function talker(lines: string[]): Talker {
+	lines = [...lines]
 	let next = 0
 	let current: { rows: string[]; length: number; age: number; hold: number } | null = null
 	let wait = 0
@@ -58,6 +61,11 @@ export function talker(lines: string[]): Talker {
 		},
 		say(text) {
 			current = { rows: wrap(text, BUBBLE_MAX_TEXT), length: text.length, age: 0, hold: holdTicks(text) }
+		},
+		setLines(now) {
+			lines = [...now]
+			next = 0
+			wait = Math.min(wait, GAP_TICKS)
 		},
 		showing() {
 			if (!current) return null
@@ -104,7 +112,7 @@ export function bubbleSize(rows: string[]) {
 
 /**
  * A speech bubble at (0, 0), `w` by `h`, its tail pointing down from `tailX`
- * along the bottom. Only the first `shown` letters are out, the rest still
+ * along the bottom (or up from its top, for a bubble under its speaker). Only the first `shown` letters are out, the rest still
  * to come; it pops up a pixel bigger for its first moment.
  */
 export function drawBubble(
@@ -115,6 +123,7 @@ export function drawBubble(
 	w: number,
 	h: number,
 	tailX: number,
+	below = false,
 ) {
 	const pop = age < 4 ? 1 : 0
 	const x = -pop
@@ -133,10 +142,11 @@ export function drawBubble(
 	for (let i = 0; i < TAIL; i++) {
 		const across = Math.max(1, 4 - i)
 		ctx.fillStyle = INK
-		ctx.fillRect(tx - 1 + i, h - 1 + i, across + 2, 1)
+		const ty = below ? -i : h - 1 + i
+		ctx.fillRect(tx - 1 + i, ty, across + 2, 1)
 		if (i < TAIL - 1) {
 			ctx.fillStyle = PAPER
-			ctx.fillRect(tx + i, h - 1 + i, across, 1)
+			ctx.fillRect(tx + i, ty, across, 1)
 		}
 	}
 	// The words, typed out a letter at a time

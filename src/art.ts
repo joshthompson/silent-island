@@ -166,6 +166,8 @@ function blipEyesArt(frame: number, lx = 0, ly = 0) {
 	})
 }
 export const BLIP_EYES = [0, 1, 2, 3].map((frame) => blipEyesArt(frame))
+/** FOREST: no eyes at all: Blip seen from behind, climbing a ladder. */
+export const BLIP_NO_EYES = bake(BLIP_BODY.w, BLIP_BODY.h, () => {})
 /** Where his pupils can look: across and up and down. */
 const LOOK_X = [-1, 0, 1]
 const LOOK_Y = [-2, -1, 0, 1, 2]
