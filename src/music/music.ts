@@ -161,6 +161,20 @@ export function collectDrumHit(index: number, step: number) {
 	drumHits[index] = { from: step >= lined() ? step : nextDrumStep(index, lined()), at: performance.now() }
 }
 
+/**
+ * The mime takes the last drum hit collected back off the bar: it's not
+ * heard any more, and the next token collected puts it back. Where it falls
+ * in a bar, and how long a bar is, in steps; or undefined if there's none
+ * to take, or a token's still flying in.
+ */
+export function takeDrumHit() {
+	const landed = drumHits.filter(Boolean).length
+	if (!landed || landed !== drumsReserved) return undefined
+	const index = --drumsReserved
+	drumHits.length = index
+	return { step: DRUM_BEAT[index].step, every: STEPS_PER_BAR }
+}
+
 /** The first step any drums are heard from, or Infinity. */
 export const drumsFrom = () => Math.min(Number.POSITIVE_INFINITY, ...drumHits.filter(Boolean).map((h) => h.from))
 
@@ -231,7 +245,7 @@ function start() {
 	const step = Math.ceil(now + 2)
 	const master = context.createGain()
 	master.gain.setValueAtTime(0, context.currentTime)
-	master.gain.linearRampToValueAtTime(VOLUME, context.currentTime + 0.4)
+	master.gain.linearRampToValueAtTime(VOLUME * (1 - hushed), context.currentTime + 0.4)
 	const compressor = context.createDynamicsCompressor()
 	compressor.threshold.value = -14
 	compressor.ratio.value = 4
@@ -282,6 +296,17 @@ if (import.meta.hot) {
 		clearInterval(timer)
 		playing?.master.disconnect()
 	})
+}
+
+/** How far the music's faded down: 0 not at all, 1 silent. */
+let hushed = 0
+
+/** Fades the music down, smoothly: 0 back up full, 1 to silence. For the mime, who works in silence. */
+export function hush(amount: number) {
+	const to = Math.round(Math.max(0, Math.min(1, amount)) * 50) / 50
+	if (to === hushed) return
+	hushed = to
+	if (playing) playing.master.gain.setTargetAtTime(VOLUME * (1 - to), context.currentTime, 0.12)
 }
 
 /** A note now, over the music: a chime for something collected. */

@@ -1,7 +1,7 @@
 /**
  * The music's instruments, and its patterns: a tiny Web Audio synth, copied
  * from the run game (scoopbusrunclub `apps/run-game/src/music/synth.ts`), so
- * the music is made on the spot rather than shipped as files. Music Land adds
+ * the music is made on the spot rather than shipped as files. Silent Island adds
  * `strings`.
  *
  * A track is a voice and a pattern, one token per step:

@@ -143,39 +143,71 @@ const EYE_ROWS: [number, number][] = [
 
 /**
  * Blip's eyes, the same size as the body so they're drawn the same way:
- * open, lidded, half shut and shut. A big one and a small one, looking ahead.
+ * open, lidded, half shut and shut. A big one and a small one, their pupils
+ * looking ahead, or across (-1 ahead, 1 back, as he's drawn facing left) and
+ * up or down (-2 up to 2 down).
  */
-export const BLIP_EYES = [0, 1, 2, 3].map((frame) =>
-	bake(BLIP_BODY.w, BLIP_BODY.h, (p) => {
+function blipEyesArt(frame: number, lx = 0, ly = 0) {
+	return bake(BLIP_BODY.w, BLIP_BODY.h, (p) => {
 		if (frame === 3) {
 			p.fill(PAPER)(14, 35, 7, 1)
 			p.fill(PAPER)(3, 35, 5, 1)
 			return
 		}
 		p.disc(17.5, 34.5, 4.5, PAPER)
-		p.fill(INK)(16, 34, 2, 2)
-		p.map(3, 32, ['.www.', 'wwwww', 'w##ww', 'w##ww', 'wwwww', '.www.'], { w: PAPER, '#': INK })
+		p.fill(INK)(16 + lx, 34 + ly, 2, 2)
+		// The small one's pupil goes only a pixel up or down, so it stays inside it
+		p.map(3, 32, ['.www.', 'wwwww', 'wwwww', 'wwwww', 'wwwww', '.www.'], { w: PAPER })
+		p.fill(INK)(4 + lx, 34 + Math.max(-1, Math.min(1, ly)), 2, 2)
 		// The lids: the body shows through above and below
 		const [top, bottom] = EYE_ROWS[frame]
 		p.g.clearRect(0, 0, BLIP_BODY.w, top)
 		p.g.clearRect(0, bottom + 1, BLIP_BODY.w, BLIP_BODY.h)
-	}),
-)
+	})
+}
+export const BLIP_EYES = [0, 1, 2, 3].map((frame) => blipEyesArt(frame))
+/** Where his pupils can look: across and up and down. */
+const LOOK_X = [-1, 0, 1]
+const LOOK_Y = [-2, -1, 0, 1, 2]
+/** His open eyes (and lidded, and half shut) looking every way, [frame][across][up or down]. */
+export const BLIP_EYES_LOOK = [0, 1, 2].map((frame) => LOOK_X.map((lx) => LOOK_Y.map((ly) => blipEyesArt(frame, lx, ly))))
+/** His eyes, for a blink frame, looking this way. */
+export function blipEyes(frame: number, lx: number, ly: number) {
+	if (frame >= 3 || (lx === 0 && ly === 0)) return BLIP_EYES[frame]
+	return BLIP_EYES_LOOK[frame][Math.max(-1, Math.min(1, lx)) + 1][Math.max(-2, Math.min(2, ly)) + 2]
+}
 
 // --- Tokens: a gold quaver -------------------------------------------------
 
-export const TOKEN_SIZE = { w: 8, h: 9 }
+export const TOKEN_SIZE = { w: 11, h: 14 }
 
-const TOKEN_MAP = ['.....#..', '.....##.', '.....#.#', '.....#..', '..####..', '.#oooo#.', '#owooo#.', '#ooooo#.', '.#####..']
+/** A chubby quaver: a round head with a glint ('w') and a shade ('s'), a gold stem up to a point, a curly gold flag. */
+const TOKEN_MAP = [
+	'.....#.....',
+	'....#o#....',
+	'....#oo#...',
+	'....#o#o#..',
+	'....#o##o#.',
+	'....#o#.#o#',
+	'....#o#.#o#',
+	'....#o#..#.',
+	'..###o#....',
+	'.#wooo#....',
+	'#wwooo#....',
+	'#oooos#....',
+	'.#osss#....',
+	'..####.....',
+]
 export const GOLD = '#f2b632'
 export const GOLD_LIGHT = '#fff3c4'
+export const GOLD_DARK = '#c98a1c'
 
 export const TOKEN = bake(TOKEN_SIZE.w, TOKEN_SIZE.h, (p) =>
-	p.map(0, 0, TOKEN_MAP, { '#': INK, o: GOLD, w: GOLD_LIGHT }),
+	p.map(0, 0, TOKEN_MAP, { '#': INK, o: GOLD, w: GOLD_LIGHT, s: GOLD_DARK }),
 )
 /** The token all white, for the flash as it lands. */
 export const TOKEN_FLASH = bake(TOKEN_SIZE.w, TOKEN_SIZE.h, (p) =>
-	p.map(0, 0, TOKEN_MAP, { '#': PAPER, o: PAPER, w: PAPER }),
+	p.map(0, 0, TOKEN_MAP, { '#': PAPER, o: PAPER, w: PAPER, s: PAPER }),
 )
 
 // --- Riffs: a disc in the part's colour, with a mark ------------------------

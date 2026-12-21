@@ -1,7 +1,7 @@
 import type { Track, Voice } from './synth'
 
 /**
- * Music Land's song, in A minor, made of riffs: two bars each, over the same
+ * Silent Island's song, in A minor, made of riffs: two bars each, over the same
  * four chords, Am F C G, half a bar each. Lead, strings and bass each play
  * one riff at a time, all of them starting together, so any riff fits with
  * any other. Each riff is out in the level to be collected: till it is,

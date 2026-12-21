@@ -34,6 +34,7 @@ import {
 } from './level'
 import { backdrop } from './backdrop'
 import * as demos from './demos' // DEMO
+import * as dj from './dj' // DJ
 import * as music from './music/music'
 import { oldBeat } from './music/old'
 import { DRUM_BEAT, RIFF, RIFF_PARTS, RIFF_STEPS } from './music/song'
@@ -43,7 +44,15 @@ import { TAIL, type Talker, bubbleSize, drawBubble, talker } from './dialog'
 /** The view, in art pixels, 16:9. It's drawn at 2×: 1280×720 on the screen. */
 export const VIEW = { w: 640, h: 360 }
 /** How far the world goes: the level, and the demos past it with ?demo. */
-const WORLD_WIDTH = demos.END // DEMO: was LEVEL_WIDTH
+const WORLD_WIDTH = dj.ON ? dj.END : demos.END // DEMO, DJ: was LEVEL_WIDTH
+/** Where the world starts, on the left: with ?dj, at the DJ set. */
+const WORLD_LEFT = dj.ON ? dj.START : 0 // DJ: was 0
+/** The wall at the left end of the level: its top, far up out of sight, and its foot, well under the ground. */
+const LEFT_WALL = { top: -2000, bottom: wy(760) }
+/** A stage's side, with a pit beside it, is a wall this far down. */
+const STAGE_SIDE_BOTTOM = wy(300) + 400
+/** A stage beside one this much higher or less is a step he walks up, not a wall. */
+const STAGE_STEP = 6
 /** The music bar along the bottom. */
 const HUD_H = 40
 /** Where the ground Blip stands on sits on the screen, down from the top. */
@@ -55,6 +64,30 @@ const LOOK_AHEAD = 0.15
 /** Where Blip sits on the screen, down from the top, when he's been heading down a while. */
 const FALL_ON_SCREEN = Math.round((VIEW.h - HUD_H) * 0.32)
 const CAMERA_BOTTOM = 300 - (VIEW.h - HUD_H)
+/**
+ * Seeing down off a high place. Stood up on something with ground well below
+ * near him (under him, or ahead the way he's facing), Blip rises up the view
+ * so the ground below is on screen. Where it looks for it, across from him
+ * the way he's facing (less is behind); how much lower ground has to be to
+ * count, and the most it'll make room for; how far up from the music bar
+ * that ground should show; the highest he'll go up the view; and how quickly
+ * it eases there, and back.
+ *
+ * Holding down, stood still, he looks further down: after this many ticks,
+ * he's this far down from the top of the view.
+ */
+const CAMERA_LOOK = {
+	probes: [-40, 0, 50, 110, 180],
+	from: 36,
+	most: 240,
+	margin: 26,
+	highest: 70,
+	ease: 0.04,
+	back: 0.025,
+	peekAfter: 22,
+	peekAt: 64,
+	peekEase: 0.06,
+}
 
 /** Characters turn to look at Blip once he's this far past them, this many ticks after. */
 const NPC_TURN = 10
@@ -143,15 +176,34 @@ const ZIP_DRAG = 0.005
 const ZIP_MAX = 9
 /** Ticks after letting go of a zipline before it'll take him again. */
 const ZIP_COOL = 20
+/**
+ * Ropes: how near the hook of his flag has to come to one to catch it, and
+ * how far down from where it's hung at least; how hard pushing left or right
+ * swings him; how much of its swing it keeps a tick, held and not; how far
+ * out it can swing; how long till he can catch it again; and how much of the
+ * swing he takes with him letting go, and how much of a jump.
+ */
+const ROPE = { reach: 8, top: 16, pump: 0.06, keep: 0.997, keepFree: 0.985, most: 1.35, cool: 40, carry: 1.1, jump: 0.75, slide: 2.5, end: 8, noteEvery: 16 }
+/** The notes a slide down a rope plucks, one each ROPE.noteEvery down it: falling as he goes. */
+const ROPE_SLIDE_NOTES = ['C5', 'A4', 'G4', 'E4', 'D4', 'C4', 'A3', 'G3', 'E3', 'D3', 'C3', 'A2']
 /** The thin platforms down drops through, and for how long it won't land on the one it dropped from. */
 const DROP_THROUGH = new Set<PlatformKind>(['shelf', 'paper'])
 const DROP_TICKS = 12
 /**
- * The slingshot: its fork's height and width, how far back it's pulled and
- * for how long, and its flight back to the start: how long, and how high.
+ * The slingshot: how tall it is, how far back it's pulled and for how long,
+ * and its flight back to the start: how long, and how high. It's a tall Y: a
+ * trunk up to SLING_SPLIT, then two arms spreading up and out, two across for
+ * every one up. Its pouch hangs between them, above Blip's head, so he walks
+ * under it and has to jump up into it.
  */
-const SLING_FORK = 60
-const SLING_GAP = 24
+const SLING_FORK = 78
+const SLING_SPLIT = 44
+/** How far out from the middle its frame reaches, either way, with room for its ink. */
+const SLING_HALF = 24
+/** How far down from the tips the bands are tied round the arms. */
+const SLING_TIE = 7
+/** How far below the tips the pouch hangs at rest. */
+const SLING_SAG = 12
 const SLING_PULL = 26
 const SLING_LOAD = 40
 const SLING_FLIGHT = 220
@@ -164,6 +216,11 @@ const SLING_WOOD = '#8a5a34'
 const SLING_WOOD_LIGHT = '#b07a4a'
 const SLING_BAND = '#c0392b'
 const SLING_POUCH = '#6b4226'
+const SLING_WOOD_DARK = '#6e4428'
+const SLING_BAND_DARK = '#7a1f16'
+const SLING_POUCH_LIGHT = '#8f5c3a'
+/** The pouch: a little leather cup, its middle in the middle ('l' its light edge, 'd' its shade). */
+const SLING_CUP = ['.########.', '#llpppppp#', '#lppppppd#', '.#ppppdd#.', '..######..']
 /** On the beat, a jump goes this much higher, and a stomp plunges this much faster. */
 const BEAT_JUMP = 1.15
 const BEAT_STOMP = 1.6
@@ -206,6 +263,29 @@ const BLINK = [1, 2, 3, 3, 3, 2, 1, 1]
  * come round before he does as he's told.
  */
 const SLEEP_AFTER = 3600
+/**
+ * Stood about, left alone, now and then he does something to pass the time:
+ * nods along to the beat; kicks his legs out to it, one then the other; or
+ * looks up, leaning back, then down, leaning over, and round behind him and
+ * back. How long he stands first, and between them, least and most, in
+ * ticks; how many beats a nod or a dance lasts; how long a look round takes.
+ */
+const IDLE = { after: 480, gapLeast: 720, gapMost: 1500, nodBeats: 8, danceBeats: 8, look: 300, nodAfter: 1200, nodChance: 0.3 }
+/**
+ * Stopped at the edge of a drop, facing it, a moment, he peeks over: up on
+ * his front foot, leaning out, looking down. A big drop and he's soon back,
+ * trembling, looking away. How long a pause first, in ticks; how
+ * near the edge he has to be; how far down it has to go, and how far for a
+ * big one; how long leaning out, looking, and coming back; how soon a big
+ * one scares him, and how long he's scared; how far in from the edge his
+ * back foot, the one he stands on, has to be (he shuffles back to it); and
+ * the least he steps back, scared: as far as gets both feet on the ground.
+ */
+const PEEK = { after: 40, near: 16, least: 30, big: 120, lean: 18, look: 110, back: 20, scareAt: 30, scared: 60, footing: 3, hop: 3 }
+type IdleKind = 'nod' | 'dance' | 'look' | 'peek'
+/** How he's passing the time: turned round his feet (or `pivot`, across his art), dropped, his pupils, a foot kicked out. */
+type IdlePose = { angle: number; drop: number; lx: number; ly: number; kick: { front: boolean; out: number; lift: number } | null; pivot?: number }
+const STILL: IdlePose = { angle: 0, drop: 0, lx: 0, ly: 0, kick: null }
 const ZZZ_AFTER = 900
 const ZZZ_EVERY = 55
 const WAKE_TICKS = 18
@@ -246,8 +326,31 @@ export interface Platform {
 	/** A hilly stage drawn once, kept. */
 	drawn?: HTMLCanvasElement
 	mover?: { dx: number; dy: number; legTicks: number; count: number }
+	/** DEMO: it moves about (a demo's moving platform), so it's no edge to grab hold of. */
+	moves?: boolean
+	/** DEMO: going, out from under anything on it, in this many ticks (a beat block's set ending, a piano key giving way). */
+	leaving?: number
 	/** A music stand's floor, where its tripod stands, if it's not the speakers' floor. */
 	standFloor?: number
+}
+
+/**
+ * A rope (in the DJ set, an audio lead) hanging from (x, y), that he can
+ * catch with the hook of his flag and swing on. Its angle is from straight
+ * down, more swinging it out to the right; spin, how fast that's changing.
+ */
+export interface Rope {
+	id: string
+	x: number
+	y: number
+	length: number
+	angle: number
+	spin: number
+	/** Ticks till he can catch it again, let go of. */
+	cool: number
+	/** Its cable, and the plug on its end. */
+	colour: string
+	plug: string
 }
 
 /** A slingshot: where it stands, its ground, found once there's ground to find. */
@@ -427,6 +530,7 @@ export function createLevel() {
 	const walls: Wall[] = []
 	const ceilings: Ceiling[] = []
 	const ziplines: Zipline[] = []
+	const ropes: Rope[] = []
 	const enemies: Enemy[] = []
 	// The slingshots: on the riser, and at the end of the demos
 	const slings: Sling[] = [wx(SLINGSHOT.x), demos.SLINGSHOT_X /* DEMO */].map((x) => ({ x, ground: 0, fired: 99 }))
@@ -442,6 +546,8 @@ export function createLevel() {
 	/** Ticks of screen shake left, from a stomp. */
 	let shake = 0
 	const camera = { x: 0, y: 0 }
+	/** DEMO: where the view is, shaking and all, as last set. */
+	const viewAt = { x: 0, y: 0 }
 	let groundY = wy(286.4)
 
 	const player = {
@@ -464,6 +570,9 @@ export function createLevel() {
 		 * He starts the level asleep (Zs not up yet).
 		 */
 		idle: SLEEP_AFTER,
+		/** Passing the time, stood about: what he's doing, ticks into it, and the beat it starts on; and ticks till the next. */
+		idleAct: null as null | { kind: IdleKind; age: number; beat: number; big?: boolean; hop?: number },
+		idleWait: IDLE.after,
 		/** Ticks still coming round, just woken, and whether he's ever been woken. */
 		waking: 0,
 		woken: false,
@@ -509,12 +618,16 @@ export function createLevel() {
 		dropFrom: null as Platform | null,
 		dropUntil: -1,
 		/** In the slingshot: pulled back in it, then flying back to the start. */
+		/** Held up in the mime's hand: where it's holding him, and how many times he's wriggled to get free. */
+		held: null as null | { x: number; y: number; wriggles: number },
 		sling: null as null | { stage: 'load' | 'fly'; age: number; from: { x: number; y: number }; to: { x: number; y: number } },
 		/** The jump he's pressed was on the beat, and the stomp he's in was. */
 		jumpOnBeat: false,
 		stompOnBeat: false,
 		/** The zipline he's riding: where his hook is along it, and his speed along the wire. */
 		zip: null as { line: Zipline; x: number; u: number; settle: number } | null,
+		/** The rope he's swinging on, and how far down it he's got hold of it. */
+		rope: null as { rope: Rope; at: number } | null,
 		/** How far he's swung round his hook, feet first: from riding a zipline, easing back after. */
 		swing: 0,
 		/** His hearts, and ticks till he can be hurt again (he blinks till then). */
@@ -524,21 +637,27 @@ export function createLevel() {
 		power: 0,
 	}
 	if (demos.START_THERE) demos.startAt(player) // DEMO
+	if (dj.ON) dj.startAt(player) // DJ
 	let lookAhead = player.facing * VIEW.w * LOOK_AHEAD
 	/** Blip's speed, smoothed: which way he's been heading, for the camera. */
 	const momentum = { x: 0, y: 0 }
 	/** How far the camera has lifted Blip up the view to see below him, 0 to 1. */
 	let lookDown = 0
+	/** How far below him the ground is that the camera's making room for, smoothed, in pixels. */
+	let ledge = 0
+	/** How long down's been held, stood still, and how far he's looking down for it, 0 to 1. */
+	let peekHeld = 0
+	let peek = 0
 	/** Ticks since a heart was lost, for the HUD. */
 	let heartLost = 99
 	/** When the hint about the keys goes, once Blip's been woken. */
 	let hintUntil = 0
-	camera.x = clamp(player.x - VIEW.w / 2 + lookAhead, 0, WORLD_WIDTH - VIEW.w)
+	camera.x = clamp(player.x - VIEW.w / 2 + lookAhead, WORLD_LEFT, WORLD_WIDTH - VIEW.w)
 	camera.y = clamp(groundY - GROUND_ON_SCREEN, CAMERA_TOP, CAMERA_BOTTOM)
 
 	// setup runs inside the constructor, so it hands the Scene over itself
 	let scene!: Scene
-	new Scene('music-land', {
+	new Scene('silent-island', {
 		width: VIEW.w,
 		height: VIEW.h,
 		frameRate: TICK,
@@ -547,7 +666,7 @@ export function createLevel() {
 		// Game state lives in plain objects, ported from the ActionScript, so
 		// every Controller is read afresh each paint
 		volatile: true,
-		images: [...Object.values(PICKUP), ...PUFF, art.BLIP_FRAME, ...art.BLIP_EYES, art.TOKEN_FLASH, art.RIFF_FLASH, art.CLEF, ...NPC_IMAGES],
+		images: [...Object.values(PICKUP), ...PUFF, art.BLIP_FRAME, ...art.BLIP_EYES, ...art.BLIP_EYES_LOOK.flat(2), art.TOKEN_FLASH, art.RIFF_FLASH, art.CLEF, ...NPC_IMAGES],
 		assetOrder: ['hud', 'popup', 'speech', 'player', 'puff', 'enemy', 'token', 'riff', 'npc', 'zipline', 'sign', 'platform', 'scenery', 'background'],
 		setup: (s) => {
 			scene = s
@@ -608,6 +727,17 @@ export function createLevel() {
 				)
 				ceilings.push({ y: p.y + depth, left: p.x, right: p.x + p.w })
 			}
+			// The left end of the level: a block like the climb's, from the
+			// first stage's end off the left of the world, up out of sight and
+			// down past the ground. Its face is a wall to wall-jump off.
+			if (!dj.ON) {
+				const face = Math.round(Math.min(...platforms.filter((q) => q.kind === 'stage').map((q) => q.x)))
+				const left = WORLD_LEFT - 40
+				const p: Platform = { id: 'left-wall', kind: 'tower', x: left, y: LEFT_WALL.top, w: face - left, hit: 99, depth: LEFT_WALL.bottom - LEFT_WALL.top }
+				platforms.push(p)
+				scene.addController(platformController(p))
+				walls.push({ x: face, top: LEFT_WALL.top, bottom: LEFT_WALL.bottom, blocks: 'left' })
+			}
 			// The drum, standing on the stage (under anything over it), its top its head's middle
 			{
 				const w = ws(DRUM.w)
@@ -665,7 +795,7 @@ export function createLevel() {
 				scene.addController(enemy('cup', i, x, ground - CUP_HOVER.over + 1, true, c.respawns))
 			})
 			// DEMO: the demos, carrying on from the end of the level
-			demos.build({
+			const world: demos.DemoWorld = {
 				player,
 				platforms,
 				addController: (...c) => scene.addController(...c),
@@ -676,13 +806,21 @@ export function createLevel() {
 					return p
 				},
 				addWall: (x, top, bottom, blocks) => walls.push({ x, top, bottom, blocks }),
+				view: () => ({ x: viewAt.x, y: viewAt.y, w: VIEW.w, h: VIEW.h }),
+				topAt,
+				takeNote: takeNoteFromBar,
+				collectNote: collectToken,
 				hurt: (x) => hurt({ x } as Enemy),
 				dust,
 				shake: (n) => {
 					shake = Math.max(shake, n)
 				},
 				tick: () => tick,
-			})
+			}
+			demos.build(world)
+			// DJ: with ?dj, the DJ set, its own level off past the demos
+			if (dj.ON) dj.build({ ...world, addRope })
+			addStageSides()
 			scene.addController(blip(), hud(), beatManager())
 		},
 		afterEnterFrames: ({ $scene }) => {
@@ -712,7 +850,7 @@ export function createLevel() {
 			lookAhead += (lead - lookAhead) * 0.04
 			const targetX = player.x - VIEW.w / 2 + lookAhead
 			camera.x += (targetX - camera.x) * 0.35
-			camera.x = clamp(camera.x, 0, WORLD_WIDTH - VIEW.w)
+			camera.x = clamp(camera.x, WORLD_LEFT, WORLD_WIDTH - VIEW.w)
 
 			// Up and down it follows the ground Blip last stood on, not every
 			// jump, but drops with him once he's below it. Heading down for a
@@ -728,10 +866,23 @@ export function createLevel() {
 			}
 			// Lifting is quicker on a zipline, which is over in a moment
 			lookDown += (wantDown - lookDown) * (wantDown > lookDown ? (player.zip ? 0.12 : 0.05) : 0.025)
-			const blipOnScreen = GROUND_ON_SCREEN + (FALL_ON_SCREEN - GROUND_ON_SCREEN) * lookDown
+			// Up high with ground below, he rises up the view to show it;
+			// holding down stood still, further
+			if (player.platform) {
+				const drop = dropNear()
+				const want = drop >= CAMERA_LOOK.from ? Math.min(drop, CAMERA_LOOK.most) : 0
+				ledge += (want - ledge) * (want > ledge ? CAMERA_LOOK.ease : CAMERA_LOOK.back)
+			}
+			const still = player.platform && player.down && Math.abs(player.vx) < 0.3 && !player.zip && !player.sling
+			peekHeld = still ? peekHeld + 1 : 0
+			peek += ((peekHeld >= CAMERA_LOOK.peekAfter ? 1 : 0) - peek) * CAMERA_LOOK.peekEase
+			const fallOnScreen = GROUND_ON_SCREEN + (FALL_ON_SCREEN - GROUND_ON_SCREEN) * lookDown
+			const ledgeOnScreen = clamp(VIEW.h - HUD_H - CAMERA_LOOK.margin - ledge, CAMERA_LOOK.highest, GROUND_ON_SCREEN)
+			let blipOnScreen = Math.min(fallOnScreen, ledgeOnScreen)
+			blipOnScreen += (Math.min(blipOnScreen, CAMERA_LOOK.peekAt) - blipOnScreen) * peek
 			const anchor = player.platform ? groundY : Math.max(groundY, player.y)
 			let targetY = anchor - blipOnScreen
-			targetY = Math.min(targetY, player.y - VIEW.h * 0.3)
+			targetY = Math.min(targetY, player.y - Math.min(VIEW.h * 0.3, blipOnScreen))
 			targetY = Math.max(targetY, player.y - (VIEW.h - HUD_H - 30))
 			// Quicker to follow when he's going down fast
 			let follow = 0.12 + 0.13 * lookDown
@@ -755,8 +906,10 @@ export function createLevel() {
 				shake--
 			}
 			const view = $scene.canvas.get()
-			view.setX(Math.round(camera.x) + shakeX)
-			view.setY(Math.round(camera.y) + shakeY)
+			viewAt.x = Math.round(camera.x) + shakeX
+			viewAt.y = Math.round(camera.y) + shakeY
+			view.setX(viewAt.x)
+			view.setY(viewAt.y)
 		},
 	})
 
@@ -783,6 +936,28 @@ export function createLevel() {
 		platforms.push(p)
 		scene.addController(platformController(p))
 		return p
+	}
+
+	/**
+	 * Every stage's sides, where they show, are walls: he can't go through
+	 * them, and he can wall-jump off them. A side shows from the stage's top
+	 * down to the top of the ground beside it, if that's lower, or all the
+	 * way down where there's a pit. A step up of a few pixels he still walks.
+	 */
+	function addStageSides() {
+		const stages = platforms.filter((p) => p.kind === 'stage')
+		for (const p of stages) {
+			for (const side of [-1, 1] as const) {
+				const edge = side < 0 ? p.x : p.x + p.w
+				const top = topAt(p, edge - side)
+				// The ground just past this side, its highest top there
+				const out = edge + side * 2
+				const beside = stages.filter((q) => q !== p && out >= q.x && out <= q.x + q.w).map((q) => topAt(q, out))
+				const below = beside.length ? Math.min(...beside) : STAGE_SIDE_BOTTOM
+				if (below - top <= STAGE_STEP) continue
+				walls.push({ x: edge, top, bottom: below, blocks: side < 0 ? 'right' : 'left' })
+			}
+		}
 	}
 
 	function platformController(p: Platform) {
@@ -1125,13 +1300,64 @@ export function createLevel() {
 	}
 
 	// --- The slingshot ------------------------------------------------------
-	// A big wooden Y at the end of the level. Walk into its pouch and it
-	// pulls back, stretching its bands, and flings Blip up in a huge arc all
-	// the way back to the start. Its bands twang back and wobble after.
+	// A big wooden Y at the end of the level. Jump up into its pouch (it
+	// hangs above his head, so walking past does nothing) and it pulls back,
+	// stretching its bands, and flings Blip up in a huge arc all the way back
+	// to the start. Its bands twang back and wobble after.
+
+	/** Which way out from the middle an arm is, at a height off the ground: none on the trunk, two across for every one up. */
+	const armOut = (up: number) => Math.max(0, Math.floor((up - SLING_SPLIT) / 2))
+
+	/**
+	 * The frame, a Y, painted once: its wood worked out column by column on
+	 * each row, a light left edge and a dark right on each limb, inked round,
+	 * with the bands' wraps tied round the arms. Its top left is SLING_HALF
+	 * left of the middle and a pixel above the tips.
+	 */
+	const slingFrame = (() => {
+		const w = SLING_HALF * 2
+		const h = SLING_FORK + 1
+		const canvas = document.createElement('canvas')
+		canvas.width = w
+		canvas.height = h
+		const g = canvas.getContext('2d')
+		if (!g) throw new Error('No 2D canvas')
+		// Each row's runs of wood, from the middle, as [from, to)
+		const runs = (up: number): [number, number][] => {
+			if (up < 1 || up > SLING_FORK) return []
+			if (up <= 2) return [[-6 + up - 1, 6 - up + 1]]
+			if (up <= SLING_SPLIT) return [[-4, 4]]
+			const o = armOut(up)
+			const cap = up === SLING_FORK ? 1 : 0
+			const left: [number, number] = [-4 - o + cap, 3 - o - cap]
+			const right: [number, number] = [-3 + o + cap, 4 + o - cap]
+			return left[1] >= right[0] ? [[left[0], right[1]]] : [left, right]
+		}
+		const wood = (x: number, up: number) => runs(up).some(([a, b]) => x >= a && x < b)
+		for (let row = 0; row < h; row++) {
+			const up = SLING_FORK + 1 - row
+			for (let x = -SLING_HALF; x < SLING_HALF; x++) {
+				let c: string | undefined
+				if (wood(x, up)) {
+					const run = runs(up).find(([a, b]) => x >= a && x < b)!
+					const tied = up <= SLING_FORK - SLING_TIE + 1 && up >= SLING_FORK - SLING_TIE && up > SLING_SPLIT
+					c = tied ? (up === SLING_FORK - SLING_TIE ? SLING_BAND_DARK : SLING_BAND) : x === run[0] ? SLING_WOOD_LIGHT : x === run[1] - 1 ? SLING_WOOD_DARK : SLING_WOOD
+					// A knot in the trunk
+					if ((up === 22 || up === 23) && x === 1) c = SLING_WOOD_DARK
+				} else if (wood(x - 1, up) || wood(x + 1, up) || wood(x, up - 1) || wood(x, up + 1)) {
+					if (up >= 1) c = art.INK
+				}
+				if (!c) continue
+				g.fillStyle = c
+				g.fillRect(x + SLING_HALF, row, 1, 1)
+			}
+		}
+		return canvas
+	})()
 
 	/** Where a slingshot's pouch is now, its middle: at rest, pulled back with Blip in it, or wobbling after. */
 	function pouchAt(sling: Sling) {
-		const rest = { x: sling.x, y: sling.ground - SLING_FORK + 30 }
+		const rest = { x: sling.x, y: sling.ground - SLING_FORK + SLING_SAG }
 		const s = player.sling
 		if (s?.stage === 'load' && sling === slingIn) {
 			const t = Math.min(1, s.age / SLING_LOAD)
@@ -1147,9 +1373,9 @@ export function createLevel() {
 			init: () => ({
 				id: `slingshot-${i}`,
 				type: 'zipline',
-				x: () => sling.x - SLING_GAP - 8,
+				x: () => sling.x - SLING_HALF - 4,
 				y: () => sling.ground - SLING_FORK - 6,
-				width: () => SLING_GAP * 2 + 16 + SLING_PULL,
+				width: () => SLING_HALF * 2 + 12 + SLING_PULL,
 				height: () => SLING_FORK + 8,
 			}),
 			drawReach: 20,
@@ -1159,10 +1385,11 @@ export function createLevel() {
 					const under = platforms.filter((p) => (p.kind === 'stage' || p.kind === 'tower' || p.kind === 'shelf') && sling.x >= p.x && sling.x <= p.x + p.w)
 					sling.ground = under.length ? Math.round(Math.min(...under.map((p) => topAt(p, sling.x)))) : wy(300)
 				}
-				// Walk (or fall) into the pouch: in he goes
-				if (player.sling || player.zip) return
+				// Jump (or fall) into the pouch: in he goes. Only in the air,
+				// so walking past under it never sets it off.
+				if (player.sling || player.zip || player.platform) return
 				const pouch = pouchAt(sling)
-				if (Math.abs(player.x - pouch.x) < 10 && player.y > pouch.y && player.y - BODY_H < pouch.y + 4) {
+				if (Math.abs(player.x - pouch.x) < 12 && player.y > pouch.y - 4 && player.y - BODY_H < pouch.y + 5) {
 					slingIn = sling
 					player.sling = { stage: 'load', age: 0, from: { x: player.x, y: player.y }, to: { x: 0, y: 0 } }
 					player.vx = 0
@@ -1174,38 +1401,40 @@ export function createLevel() {
 				}
 			},
 			draw: ({ ctx }) => {
-				const ox = sling.x - SLING_GAP - 8
+				const ox = Math.round(sling.x) - SLING_HALF - 4
 				const oy = sling.ground - SLING_FORK - 6
-				const f = (c: string, x: number, y: number, w: number, h: number) => {
-					ctx.fillStyle = c
-					ctx.fillRect(Math.round(x - ox), Math.round(y - oy), w, h)
-				}
-				const line = (c: string, x0: number, y0: number, x1: number, y1: number, t: number) => {
-					ctx.fillStyle = c
-					art.drawLine(ctx, Math.round(x0 - ox), Math.round(y0 - oy), Math.round(x1 - ox), Math.round(y1 - oy), t)
+				const band = (x0: number, y0: number, x1: number, y1: number) => {
+					const a = [Math.round(x0 - ox), Math.round(y0 - oy)] as const
+					const b = [Math.round(x1 - ox), Math.round(y1 - oy)] as const
+					ctx.fillStyle = SLING_BAND_DARK
+					art.drawLine(ctx, a[0], a[1] + 1, b[0], b[1] + 1, 1)
+					ctx.fillStyle = SLING_BAND
+					art.drawLine(ctx, a[0], a[1], b[0], b[1], 1)
 				}
 				const g = sling.ground
-				const fork = g - SLING_FORK * 0.45
-				const tips = [sling.x - SLING_GAP / 2, sling.x + SLING_GAP / 2]
+				// The bands are tied round the inside of each arm
+				const tieUp = SLING_FORK - SLING_TIE
+				const tieOut = armOut(tieUp) + 4
+				const ties = [sling.x - tieOut, sling.x + tieOut]
 				const pouch = pouchAt(sling)
+				const cupW = SLING_CUP[0].length
+				const ends = [pouch.x - cupW / 2 + 1, pouch.x + cupW / 2 - 1]
 				// The back band, behind the frame
-				line(art.INK, tips[1], g - SLING_FORK + 3, pouch.x, pouch.y, 3)
-				line(SLING_BAND, tips[1], g - SLING_FORK + 3, pouch.x, pouch.y, 1)
-				// The frame: a trunk, splitting into two arms
-				f(art.INK, sling.x - 4, fork, 8, g - fork + 1)
-				f(SLING_WOOD, sling.x - 3, fork, 6, g - fork)
-				f(SLING_WOOD_LIGHT, sling.x - 3, fork, 1, g - fork)
-				for (const tip of tips) {
-					line(art.INK, sling.x, fork + 2, tip, g - SLING_FORK, 6)
-					line(SLING_WOOD, sling.x, fork + 2, tip, g - SLING_FORK + 1, 4)
-					f(art.INK, tip - 3, g - SLING_FORK - 2, 6, 4)
-					f(SLING_WOOD_LIGHT, tip - 2, g - SLING_FORK - 1, 4, 2)
-				}
+				band(ties[1], g - tieUp, ends[1], pouch.y - 1)
+				// The frame
+				ctx.drawImage(slingFrame, 4, 6 - 1)
 				// The pouch, and the front band over it
-				f(art.INK, pouch.x - 4, pouch.y - 5, 8, 11)
-				f(SLING_POUCH, pouch.x - 3, pouch.y - 4, 6, 9)
-				line(art.INK, tips[0], g - SLING_FORK + 3, pouch.x, pouch.y, 3)
-				line(SLING_BAND, tips[0], g - SLING_FORK + 3, pouch.x, pouch.y, 1)
+				const cx = Math.round(pouch.x - cupW / 2 - ox)
+				const cy = Math.round(pouch.y - 2 - oy)
+				const cupColours: Record<string, string> = { '#': art.INK, p: SLING_POUCH, l: SLING_POUCH_LIGHT, d: SLING_WOOD_DARK }
+				SLING_CUP.forEach((row, y) =>
+					[...row].forEach((c, x) => {
+						if (c === '.') return
+						ctx.fillStyle = cupColours[c]
+						ctx.fillRect(cx + x, cy + y, 1, 1)
+					}),
+				)
+				band(ties[0], g - tieUp, ends[0], pouch.y - 1)
 			},
 		})
 	}
@@ -1404,6 +1633,28 @@ export function createLevel() {
 	const SIGN_FADED = '#9a8e7c'
 
 	/** The top of the highest solid ground at x, for things standing there. */
+	/**
+	 * How far down from where Blip's stood the ground is near him, the most
+	 * of where the camera looks: under him, ahead and a little behind. Only
+	 * what's below his feet; over a pit, with nothing under, as far down as
+	 * the lowest floor, so it shows the drop.
+	 */
+	function dropNear() {
+		let most = 0
+		for (const d of CAMERA_LOOK.probes) {
+			const x = player.x + d * player.facing
+			let below = Infinity
+			for (const p of platforms) {
+				if (p.mover || x < p.x || x > p.x + p.w) continue
+				const top = topAt(p, x)
+				if (top > player.y + 4 && top < below) below = top
+			}
+			if (below === Infinity) below = wy(300)
+			most = Math.max(most, below - player.y)
+		}
+		return most
+	}
+
 	function standingAt(x: number) {
 		const tops = platforms.filter((p) => !p.mover && x >= p.x && x <= p.x + p.w).map((p) => topAt(p, x))
 		return tops.length ? Math.min(...tops) : wy(300)
@@ -2264,7 +2515,7 @@ export function createLevel() {
 				height: () => h,
 			}),
 			onEnterFrame: ({ $scene }) => {
-				if (overlaps(bodyBox(), { l: x - 4, r: x + 4, t: y - 5, b: y + 5 })) {
+				if (overlaps(bodyBox(), { l: x - 5, r: x + 5, t: y - 7, b: y + 7 })) {
 					// scoreToken
 					addScore(100, x, y)
 					collectToken(x, y)
@@ -2639,15 +2890,16 @@ export function createLevel() {
 				return from
 			},
 			/**
-			 * Onto the screen, turned by `angle` round the hook; given
+			 * Onto the screen, turned by `angle` round the hook (or, given
+			 * `footX`, round that point on the ground across his art); given
 			 * `rainbow` (a tick), everything but the whites in rainbow
 			 * stripes running across him.
 			 */
-			end(screen: CanvasRenderingContext2D, angle: number, rainbow?: number) {
+			end(screen: CanvasRenderingContext2D, angle: number, rainbow?: number, footX?: number) {
 				const src = from.getImageData(0, 0, w, h).data
 				const dst = out.data
-				const px = HOOK.x + ROOM + 0.5
-				const py = HOOK.y + ROOM + 0.5
+				const px = (footX ?? HOOK.x) + ROOM + 0.5
+				const py = (footX !== undefined ? art.BLIP_FEET.y - 1 : HOOK.y) + ROOM + 0.5
 				const cos = Math.cos(angle)
 				const sin = Math.sin(angle)
 				for (let y = 0; y < h; y++) {
@@ -2718,7 +2970,9 @@ export function createLevel() {
 				const swung = Math.abs(player.swing) > 0.02
 				// With the plectrum's power he shimmers rainbow, flickering as it runs out
 				const rainbow = player.power > POWER_WARN || (player.power > 0 && player.power % 12 < 7)
-				const offscreen = swung || rainbow
+				// Passing the time: leaning, nodding, kicking, his eyes going
+				const idle = idlePose()
+				const offscreen = swung || rainbow || Math.abs(idle.angle) > 0.005
 				const ctx = offscreen ? swingCanvas.begin() : screen
 				const grounded = player.platform !== null
 				const sliding = player.slid > 0.5
@@ -2756,7 +3010,7 @@ export function createLevel() {
 				const bob = running && Math.cos(2 * theta) < -0.4 ? -1 : 0
 
 				const img = image(art.BLIP_FRAME)
-				const eyes = image(art.BLIP_EYES[eyeFrame()])
+				const eyes = image(art.blipEyes(eyeFrame(), idle.lx, idle.ly))
 				if (!img || !eyes) return
 				const dx = Math.round(art.BLIP_FEET.x - (art.BLIP_FEET.x * bw) / body.w)
 				const sy = bh / body.h
@@ -2786,7 +3040,7 @@ export function createLevel() {
 				const inner = { x: dx + corner.x * sx + pose.back, y: cornerY }
 				// Blip squashed to this size, made at art resolution so every pixel
 				// stays on the grid
-				const sprite = squashedBlip(img.image, eyes.image, eyeFrame(), bw, bodyH)
+				const sprite = squashedBlip(img.image, eyes.image, `${eyeFrame()}:${idle.lx}:${idle.ly}`, bw, bodyH)
 				const spriteTop = bodyTop - NECK
 				// The body covers what's under it, so a gap against it is a hole too
 				const onBody = (x: number, y: number) => sprite.covers(x - dx - pose.back, y - spriteTop)
@@ -2914,6 +3168,10 @@ export function createLevel() {
 							else ctx.fillRect(footX - 2, footY, 4, 1)
 							continue
 						}
+					} else if (idle.kick && front === idle.kick.front) {
+						// Dancing: a foot kicked out, the front one ahead, the back one behind
+						fx = hx + (front ? -idle.kick.out : idle.kick.out)
+						lift = idle.kick.lift
 					} else if (crouching) {
 						// Knees out, feet planted wide
 						fx = front ? hx - 2 : hx + 2
@@ -2925,7 +3183,7 @@ export function createLevel() {
 					ctx.fillRect(fx - 2, fy, 4, 1)
 				}
 				// The art faces left and is flipped facing right, which turns it the other way
-				if (offscreen) swingCanvas.end(screen, swung ? player.swing * (player.facing > 0 ? -1 : 1) : 0, rainbow ? tick : undefined)
+				if (offscreen) swingCanvas.end(screen, swung ? player.swing * (player.facing > 0 ? -1 : 1) : idle.angle, rainbow ? tick : undefined, swung ? undefined : (idle.pivot ?? art.BLIP_FEET.x))
 			},
 		})
 	}
@@ -2953,7 +3211,7 @@ export function createLevel() {
 		return {
 			shrink: Math.round(5 * c + s),
 			widen: 4 * Math.round(c),
-			drop: Math.round(3 * c + 3 * s),
+			drop: Math.round(3 * c + 3 * s) + idlePose().drop,
 			// Sliding he leans back; running flat out, into it
 			back: Math.round(2 * s - 2 * runPace() * (1 - s)),
 			tilt: Math.round(6 * s),
@@ -3088,7 +3346,7 @@ export function createLevel() {
 	 * its height.
 	 */
 	const squashCache = new Map<string, { canvas: HTMLCanvasElement; covers: (x: number, y: number) => boolean }>()
-	function squashedBlip(body: CanvasImageSource, eyes: CanvasImageSource, eye: number, w: number, bodyH: number) {
+	function squashedBlip(body: CanvasImageSource, eyes: CanvasImageSource, eye: string, w: number, bodyH: number) {
 		const key = `${w}x${bodyH}:${eye}`
 		const cached = squashCache.get(key)
 		if (cached) return cached
@@ -3127,6 +3385,162 @@ export function createLevel() {
 		if (!player.woken) hintUntil = tick + 600
 		player.woken = true
 		zs.length = 0
+	}
+
+	/** Where he last peeked over an edge, so it's once each time he stops there. */
+	let peekedAt = -Infinity
+
+	/**
+	 * Stood at the edge of his ground, facing it, how far down it goes past
+	 * it: to the ground below, or Infinity, a pit. 0 if he's not at an edge,
+	 * or there's ground beside it about as high, or higher.
+	 */
+	function edgeDrop() {
+		const on = player.platform
+		if (!on) return 0
+		const f = player.facing
+		const edge = f > 0 ? on.x + on.w : on.x
+		const near = (edge - player.x) * f
+		// (He can stand a little way out over it, on the edge of his feet)
+		if (near < -FOOT || near > PEEK.near) return 0
+		const x = edge + f * 10
+		let below = Infinity
+		for (const p of platforms) {
+			if (p.mover || x < p.x || x > p.x + p.w) continue
+			const top = topAt(p, x)
+			if (top < player.y + PEEK.least) return 0
+			below = Math.min(below, top)
+		}
+		return below - player.y
+	}
+
+	/** Stood about, left alone: now and then something to pass the time, till he's moved or nods off. */
+	function passTime() {
+		const calm = player.platform !== null && !asleep() && player.waking === 0 && player.idle > 0 && Math.abs(player.vx) < 0.05 && player.pose === 'stand' && !player.held && !player.sling && !player.zip && player.hurt === 0
+		if (!calm) {
+			player.idleAct = null
+			player.idleWait = IDLE.after
+			return
+		}
+		const a = player.idleAct
+		if (!a) {
+			// Stopped at the edge of a drop: a peek over it, once here
+			if (player.idle >= PEEK.after && Math.abs(player.x - peekedAt) > 4) {
+				const drop = edgeDrop()
+				if (drop > 0) {
+					peekedAt = player.x
+					player.idleAct = { kind: 'peek', age: 0, beat: 0, big: drop >= PEEK.big }
+					return
+				}
+			}
+			if (--player.idleWait > 0) return
+			// A dance or a look round; left alone a long while, now and then a nod
+			const kinds: IdleKind[] = ['dance', 'look']
+			const kind = player.idle >= IDLE.nodAfter && Math.random() < IDLE.nodChance ? 'nod' : kinds[Math.floor(Math.random() * kinds.length)]
+			// Nods and dances start on the next beat
+			player.idleAct = { kind, age: 0, beat: music.groove(1).count + 1 }
+			return
+		}
+		a.age++
+		if (a.kind === 'peek' && player.platform) {
+			const on = player.platform
+			const f = player.facing
+			// The edges of the ground he's on now (it may be carrying him), and
+			// how far he can go back from it still with his feet on it
+			const edge = f > 0 ? on.x + on.w : on.x
+			const far = f > 0 ? on.x : on.x + on.w
+			const room = () => (player.x - f * FOOT - far) * f - PEEK.footing
+			const moving = !!(on.mover || on.moves || on.leaving !== undefined)
+			// His back foot, the one he stands on, on the ground: shuffled back to it
+			const back = player.x - f * (art.BLIP_HIPS.right - art.BLIP_FEET.x)
+			if (a.age < PEEK.lean && (edge - back) * f < PEEK.footing && room() >= 0.5) player.x -= f * 0.5
+			if (a.big && a.age === PEEK.scareAt) {
+				popup('!', player.x, player.y - 52, art.PAPER)
+				// Back from it, far enough his front foot's on the ground too; on
+				// ground that moves he holds still, and never steps off the far side
+				const front = player.x + f * (art.BLIP_FEET.x - art.BLIP_HIPS.left)
+				a.hop = moving ? 0 : Math.min(Math.max(0, room()), Math.max(PEEK.hop, (front - edge) * f + PEEK.footing))
+			}
+			// Scared, a step back from it
+			if (a.big && a.hop && a.age >= PEEK.scareAt && a.age < PEEK.scareAt + 6) player.x -= (f * a.hop) / 6
+			peekedAt = player.x
+		}
+		const done =
+			a.kind === 'peek'
+				? a.age >= (a.big ? PEEK.scareAt + PEEK.scared : PEEK.lean + PEEK.look + PEEK.back)
+				: a.kind === 'look'
+					? a.age >= IDLE.look
+					: music.groove(1).count - a.beat >= (a.kind === 'nod' ? IDLE.nodBeats : IDLE.danceBeats)
+		if (done) {
+			player.idleAct = null
+			player.idleWait = IDLE.gapLeast + Math.floor(Math.random() * (IDLE.gapMost - IDLE.gapLeast))
+		}
+	}
+
+	/** Through keyframes ([when, value], when 0 to 1, in order), eased between them. */
+	function keyed(t: number, keys: [number, number][]) {
+		if (t <= keys[0][0]) return keys[0][1]
+		for (let i = 1; i < keys.length; i++) {
+			const [t1, v1] = keys[i]
+			if (t > t1) continue
+			const [t0, v0] = keys[i - 1]
+			const k = (t - t0) / (t1 - t0 || 1)
+			return v0 + (v1 - v0) * k * k * (3 - 2 * k)
+		}
+		return keys[keys.length - 1][1]
+	}
+
+	/**
+	 * How he's passing the time now: turned round his feet (back, up, is
+	 * more), dropped down (pixels), where his pupils look, and a foot kicked
+	 * out, front or back, and how far out and up.
+	 */
+	function idlePose(): IdlePose {
+		const a = player.idleAct
+		if (!a) return STILL
+		if (a.kind === 'peek') {
+			const t = a.age
+			if (a.big && t >= PEEK.scareAt) {
+				// Snapped back from it, leaning away, trembling, looking anywhere else
+				const s = t - PEEK.scareAt
+				const snap = Math.min(1, s / 7)
+				const shake = s < 24 ? Math.sin(s * 2.4) * 0.015 : 0
+				return { angle: -0.2 * (1 - snap) + 0.05 * snap * (1 - clamp((s - 30) / 25, 0, 1)) + shake, drop: 0, lx: 1, ly: 0, kick: null, pivot: art.BLIP_HIPS.right }
+			}
+			// On his back foot, his front one up out over the edge, leaning out over it from his back foot, looking down
+			const ease = (k: number) => {
+				const c = clamp(k, 0, 1)
+				return c * c * (3 - 2 * c)
+			}
+			const k = ease(t / PEEK.lean) * (a.big ? 1 : 1 - ease((t - PEEK.lean - PEEK.look) / PEEK.back))
+			return { angle: -0.2 * k, drop: 0, lx: k > 0.3 ? -1 : 0, ly: Math.round(2 * k), kick: { front: true, out: Math.round(4 * k), lift: Math.round(4 * k) }, pivot: art.BLIP_HIPS.right }
+		}
+		if (a.kind === 'look') {
+			// Up, leaning back; down, leaning over; round behind him, and ahead again
+			const t = a.age / IDLE.look
+			return {
+				angle: keyed(t, [[0, 0], [0.12, 0.13], [0.32, 0.13], [0.46, -0.11], [0.62, -0.11], [0.72, 0], [1, 0]]),
+				drop: 0,
+				lx: Math.round(keyed(t, [[0.7, 0], [0.74, 1], [0.84, 1], [0.87, -1], [0.95, -1], [0.98, 0]])),
+				ly: Math.round(keyed(t, [[0, 0], [0.08, -2], [0.34, -2], [0.42, 0], [0.47, 2], [0.62, 2], [0.7, 0]])),
+				kick: null,
+			}
+		}
+		const g = music.groove(1)
+		const n = g.count - a.beat
+		if (n < 0) return STILL
+		const p = g.phase
+		if (a.kind === 'nod') {
+			// Down sharp on the beat, back up through most of it, his eyes down with it
+			const k = p < 0.15 ? p / 0.15 : Math.max(0, 1 - (p - 0.15) / 0.6)
+			return { angle: -0.12 * k, drop: Math.round(2 * k), lx: 0, ly: k > 0.4 ? 1 : 0, kick: null }
+		}
+		// Dancing: a foot kicked out on each beat, the front one out in front,
+		// leaning back, then the back one out behind, leaning over; low, as any
+		// higher it's lost against his body
+		const k = p < 0.5 ? Math.sin((Math.PI * p) / 0.5) : 0
+		const front = n % 2 === 0
+		return { angle: (front ? 0.07 : -0.07) * k, drop: -Math.round(k), lx: 0, ly: 0, kick: { front, out: Math.round(12 * k), lift: Math.round(4 * k) } }
 	}
 
 	function blink(frames: number[]) {
@@ -3185,6 +3599,7 @@ export function createLevel() {
 			blink(Math.random() < 0.2 ? [...BLINK, ...BLINK] : BLINK)
 			player.blinkIn = 150 + Math.floor(Math.random() * 150)
 		}
+		passTime()
 		// Asleep, eyes shut
 		if (asleep()) {
 			player.blinkFrames = [3]
@@ -3225,16 +3640,38 @@ export function createLevel() {
 				music.playNote('xylophone', 'C5', 0.2, 0.3, 0.16)
 			}
 		}
-		// Off a zipline he swings back upright
-		if (!player.zip) player.swing *= 0.8
+		// Off a zipline or a rope he swings back upright
+		if (!player.zip && !player.rope) player.swing *= 0.8
 		if (player.sling) {
 			flySling()
 			player.upHeld = up
 			player.downHeld = down
 			return
 		}
+		// In the mime's hand he goes where it goes; every jump's a wriggle to get free
+		if (player.held) {
+			if (up && !player.upHeld) {
+				player.held.wriggles++
+				player.squash = Math.max(player.squash, 4)
+			}
+			player.x = player.held.x
+			player.y = player.held.y
+			player.vx = 0
+			player.vy = 0
+			player.platform = null
+			player.stomping = false
+			player.upHeld = up
+			player.downHeld = down
+			return
+		}
 		if (player.zip) {
 			rideZip(up, down)
+			player.upHeld = up
+			player.downHeld = down
+			return
+		}
+		if (player.rope) {
+			swingRope(left, right, up, down)
 			player.upHeld = up
 			player.downHeld = down
 			return
@@ -3551,6 +3988,8 @@ export function createLevel() {
 
 		// Coming down with his flag over a zipline hooks him onto it
 		if (!player.platform) tryHook(oldX, oldY, facing)
+		// And over a rope, catches it
+		if (!player.platform && !player.zip) tryRope()
 
 		// Fell off the world: back to the last solid ground, dropping in from above
 		if (player.y > FALL_LIMIT) dropIn(player.safe.x, player.safe.y)
@@ -3564,6 +4003,7 @@ export function createLevel() {
 		player.vy = 0
 		player.platform = null
 		player.zip = null
+		player.rope = null
 		player.blink = 90
 		player.stomping = false
 	}
@@ -3681,7 +4121,8 @@ export function createLevel() {
 		music.playNote('square', 'A#2', 0.08, 0.18)
 		if (player.hearts <= 0) {
 			player.hearts = HEARTS
-			dropIn(wx(PLAYER_START.x), standingAt(wx(PLAYER_START.x)))
+			const home = dj.ON ? dj.START_AT.x : wx(PLAYER_START.x) // DJ: was wx(PLAYER_START.x)
+			dropIn(home, standingAt(home))
 			popup('ouch!', player.x, player.y + 70, art.RED)
 			return
 		}
@@ -3690,6 +4131,7 @@ export function createLevel() {
 		player.vy = JUMP * 0.75
 		player.platform = null
 		player.zip = null
+		player.rope = null
 		player.stomping = false
 		player.jumps = 1
 		player.squash = 6
@@ -3809,6 +4251,180 @@ export function createLevel() {
 			// Let go of, a slack wire springs back up
 			if (z.sag > 0) z.dv -= jumped ? 3 : 1.5
 		}
+	}
+
+	/** A rope's end, swinging, hung from where it is. */
+	const ropeEnd = (r: Rope, along = r.length) => ({ x: r.x + Math.sin(r.angle) * along, y: r.y + Math.cos(r.angle) * along })
+
+	/** Catches a rope if the hook of his flag's come up against one, falling or jumping, not too near its top. */
+	function tryRope() {
+		if (player.sling || player.held) return
+		const hook = hookAt(player.x, player.y, player.facing, CATCH)
+		for (const r of ropes) {
+			if (r.cool > 0) continue
+			const end = ropeEnd(r)
+			const dx = end.x - r.x
+			const dy = end.y - r.y
+			const t = clamp(((hook.x - r.x) * dx + (hook.y - r.y) * dy) / (r.length * r.length), 0, 1)
+			const at = t * r.length
+			if (at < ROPE.top || Math.hypot(hook.x - (r.x + dx * t), hook.y - (r.y + dy * t)) > ROPE.reach) continue
+			// His speed across it sets it swinging
+			r.spin = (player.vx * Math.cos(r.angle) - player.vy * Math.sin(r.angle)) / at
+			player.rope = { rope: r, at }
+			player.jumpUntil = -1
+			player.jumps = 0
+			player.stomping = false
+			player.pose = 'stand'
+			player.platform = null
+			player.squash = Math.max(player.squash, 4)
+			music.playNote('pluck', 'G3', 0.14, 0.15)
+			return
+		}
+	}
+
+	/**
+	 * Swinging on a rope: it swings as a pendulum, pushing left or right swings
+	 * it harder that way; jump off with its swing and a jump. Holding down
+	 * slides him down it to its plug; pressing down again there lets go.
+	 */
+	function swingRope(left: boolean, right: boolean, up: boolean, down: boolean) {
+		const hang = player.rope
+		if (!hang) return
+		const r = hang.rope
+		const push = (right ? 1 : 0) - (left ? 1 : 0)
+		r.spin += (-G * Math.sin(r.angle) + push * ROPE.pump * Math.cos(r.angle)) / hang.at
+		r.spin *= ROPE.keep
+		r.angle += r.spin
+		if (Math.abs(r.angle) > ROPE.most) {
+			r.angle = Math.sign(r.angle) * ROPE.most
+			r.spin = 0
+		}
+		if (push) player.facing = push
+		const oldX = player.x
+		const oldY = player.y
+		const hook = ropeEnd(r, hang.at)
+		player.x = hook.x + (HOOK.x - art.BLIP_FEET.x) * player.facing
+		player.y = hook.y - (HOOK.y - art.BLIP_FEET.y)
+		// Hanging down along it, turned round his hook
+		player.swing = player.facing > 0 ? -r.angle : r.angle
+		player.vx = player.x - oldX
+		player.vy = player.y - oldY
+		const jumped = up && !player.upHeld
+		// Down slides him down it while held; pressed again at the bottom, he lets go
+		const bottom = r.length - ROPE.end
+		const dropped = down && !player.downHeld && hang.at >= bottom
+		if (down && !dropped && hang.at < bottom) {
+			const at = Math.min(bottom, hang.at + ROPE.slide)
+			// Keeping his speed round, the swing slows as the rope gets longer
+			r.spin *= hang.at / at
+			const step = Math.floor(at / ROPE.noteEvery)
+			if (step !== Math.floor(hang.at / ROPE.noteEvery)) music.playNote('pluck', ROPE_SLIDE_NOTES[Math.min(step, ROPE_SLIDE_NOTES.length - 1)], 0.08, 0.1)
+			hang.at = at
+		}
+		if (jumped || dropped) {
+			player.rope = null
+			r.cool = ROPE.cool
+			const speed = r.spin * hang.at
+			player.vx = Math.cos(r.angle) * speed * ROPE.carry
+			player.vy = -Math.sin(r.angle) * speed * ROPE.carry
+			if (jumped) {
+				player.vy = Math.max(JUMP * 1.4, Math.min(player.vy, 0) + JUMP * ROPE.jump)
+				player.jumps = 1
+			} else {
+				// Off the bottom, downwards
+				player.vy = Math.max(player.vy, 1)
+				player.jumps = 1
+			}
+		}
+	}
+
+	/** Adds a rope hanging from (x, y), and draws it, a cable with a plug on its end; it swings by itself when he's not on it. */
+	function addRope(x: number, y: number, length: number, colour = '#2b2b33', plug = '#c9ccd3') {
+		const r: Rope = { id: `rope-${ropes.length}`, x, y, length, angle: 0, spin: 0, cool: 0, colour, plug }
+		ropes.push(r)
+		scene.addController(ropeController(r))
+		return r
+	}
+
+	function ropeController(r: Rope) {
+		const PAD = 12
+		/** Where it bends, from top to bottom: held, straight to his hook, the rest hanging on from it, trailing. */
+		const points = () => {
+			const hang = player.rope?.rope === r ? player.rope : null
+			const out: { x: number; y: number }[] = [{ x: r.x, y: r.y }]
+			const n = 10
+			let x = r.x
+			let y = r.y
+			let a = r.angle
+			const step = r.length / n
+			for (let i = 1; i <= n; i++) {
+				const along = i * step
+				if (hang && along <= hang.at) {
+					const p = ropeEnd(r, along)
+					x = p.x
+					y = p.y
+				} else {
+					// The free end trails behind the swing, and hangs back towards straight down
+					a += (-r.spin * 2.2 - a * (hang ? 0.35 : 0.08)) * (hang ? 1 : 0.5)
+					x += Math.sin(a) * step
+					y += Math.cos(a) * step
+				}
+				out.push({ x, y })
+			}
+			return out
+		}
+		return createController({
+			init: () => ({
+				id: r.id,
+				type: 'zipline',
+				x: () => r.x - r.length - PAD,
+				y: () => r.y - PAD,
+				width: () => r.length * 2 + PAD * 2,
+				height: () => r.length + PAD * 2,
+			}),
+			onEnterFrame: () => {
+				if (r.cool > 0) r.cool--
+				if (player.rope?.rope === r) return
+				// Not held: swinging down to still, a longer rope slower
+				const reach = r.length * 0.66
+				r.spin += (-G * Math.sin(r.angle)) / reach
+				r.spin *= ROPE.keepFree
+				r.angle += r.spin
+			},
+			draw: ({ ctx }) => {
+				const ox = r.x - r.length - PAD
+				const oy = r.y - PAD
+				const pts = points()
+				// The cable: two pixels, a pixel of shine along it
+				ctx.fillStyle = r.colour
+				for (let i = 1; i < pts.length; i++) {
+					art.drawLine(ctx, Math.round(pts[i - 1].x - ox), Math.round(pts[i - 1].y - oy), Math.round(pts[i].x - ox), Math.round(pts[i].y - oy), 2)
+				}
+				// Where it's hung: a clamp
+				ctx.fillStyle = art.INK
+				ctx.fillRect(Math.round(r.x - ox) - 3, Math.round(r.y - oy) - 2, 6, 4)
+				// The plug on the end, along the cable's last bit
+				const end = pts[pts.length - 1]
+				const before = pts[pts.length - 2]
+				const a = Math.atan2(end.x - before.x, end.y - before.y)
+				const at = (d: number) => ({ x: Math.round(end.x + Math.sin(a) * d - ox), y: Math.round(end.y + Math.cos(a) * d - oy) })
+				ctx.fillStyle = art.INK
+				for (let d = -1; d <= 7; d++) {
+					const p = at(d)
+					ctx.fillRect(p.x - 2, p.y - 1, 4, 3)
+				}
+				ctx.fillStyle = r.plug
+				for (let d = 0; d <= 3; d++) {
+					const p = at(d)
+					ctx.fillRect(p.x - 1, p.y, 2, 1)
+				}
+				ctx.fillStyle = '#e9e2cc'
+				for (let d = 5; d <= 9; d++) {
+					const p = at(d)
+					ctx.fillRect(p.x, p.y, 1, 1)
+				}
+			},
+		})
 	}
 
 	/** A jump's speed up: higher if it was pressed on the beat, which shows. */
@@ -4313,6 +4929,24 @@ export function createLevel() {
 		}
 	}
 
+	/**
+	 * DEMO: the mime pulls a note out of the music bar, near `nearX` along it
+	 * (on screen): the last drum hit collected, nearest there of where it
+	 * shows, which stops being heard; or, with none to take, one out of the
+	 * staff, from nothing. Where on screen it came out.
+	 */
+	function takeNoteFromBar(nearX: number) {
+		const top = barTop()
+		const x = clamp(nearX, FADE_FROM + FADE_OVER, VIEW.w - 8)
+		const hit = music.takeDrumHit()
+		if (!hit) return { x, y: top + STAFF_TOP + 2 * STAFF_GAP }
+		// Of where it comes round, the nearest to there that's on the bar
+		const position = music.position()
+		const near = position + (x - SPEAKER_X) / STEP_PX
+		const step = hit.step + hit.every * Math.round((near - hit.step) / hit.every)
+		return { x: clamp(barX(step, position), FADE_FROM + FADE_OVER, VIEW.w - 8), y: top + DRUMS_Y }
+	}
+
 	function hud() {
 		return createController({
 			init: () => ({
@@ -4360,7 +4994,7 @@ export function createLevel() {
 
 	// For poking at the game from the console while developing
 	if (import.meta.env.DEV) {
-		Object.assign(window, { musicLand: { scene, player, platforms, enemies, music, camera, ziplines, walls, ticks: () => tick } })
+		Object.assign(window, { silentIsland: { scene, player, platforms, enemies, music, camera, ziplines, ropes, slings, walls, ticks: () => tick } })
 	}
 	return scene
 }

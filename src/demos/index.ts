@@ -6,7 +6,11 @@
  * To take them out: delete this folder, and the lines marked `// DEMO` in
  * game.tsx (and the second slingshot, `demos.SLINGSHOT_X`, from its list).
  *
- * Left to right, each followed by a second take on it:
+ * First the mime, the bad guy, on his own stretch of ground: he creeps after
+ * Blip, lunges and grabs him (jump to wriggle free before he throws him),
+ * the music fading to static the nearer he is, and the world going grey in his hand.
+ *
+ * Then, left to right, each followed by a second take on it:
  * 1. Piano keys: a bridge of keys over a pit. Each plays its note as he
  *    lands on it, and gives way if he stands on it too long.
  *    Scale stairs: floating keys climbing a scale, quicker to give way.
@@ -37,7 +41,10 @@ import { createController } from 'scoopjs'
 import * as art from '../art'
 import type { Platform } from '../game'
 import { STAGES, wx, wy } from '../level'
+import { aimArm, blendPose, CREEP_STEP, creeping, drawGrip, drawMime, HANDS, handOf, handWalking, holding, kickingUp, leaping, lunging, standing, steppingDown, walled, type MimePose, type StepKind } from '../mime'
 import * as music from '../music/music'
+import { STEPS_PER_BEAT } from '../music/song'
+import { glitch } from '../music/glitch'
 
 /** Whether Blip starts at the demos: `?demo` in the URL. */
 export const START_THERE = typeof location !== 'undefined' && new URLSearchParams(location.search).has('demo')
@@ -52,8 +59,11 @@ export interface DemoPlayer {
 	jumps: number
 	coyoteUntil: number
 	hurt: number
+	hearts: number
 	stomping: boolean
 	safe: { x: number; y: number }
+	/** In the mime's hand: where his feet are held, and how many times he's wriggled. */
+	held: { x: number; y: number; wriggles: number } | null
 }
 
 type Controller = ReturnType<typeof createController>
@@ -73,6 +83,14 @@ export interface DemoWorld {
 	dust: (x: number, y: number) => void
 	shake: (ticks: number) => void
 	tick: () => number
+	/** What's on screen, in the world. */
+	view: () => { x: number; y: number; w: number; h: number }
+	/** The top of a platform at x: its hills there, or its flat top. */
+	topAt: (p: Platform, x: number) => number
+	/** The mime pulls a note out of the music bar near x on screen: where on screen it came out. */
+	takeNote: (nearX: number) => { x: number; y: number }
+	/** A note picked up at (x, y): it flies to the music bar, as a token does. */
+	collectNote: (x: number, y: number) => void
 }
 
 // --- Bits shared by them -----------------------------------------------------
@@ -100,6 +118,10 @@ function disc(ctx: CanvasRenderingContext2D, colour: string, cx: number, cy: num
 
 const clamp = (n: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, n))
 const near = (world: DemoWorld, x: number, reach = 420) => Math.abs(world.player.x - x) < reach
+const smooth = (t: number) => {
+	const k = clamp(t, 0, 1)
+	return k * k * (3 - 2 * k)
+}
 const octave = (note: string, by: number) => note.replace(/\d/, (o) => String(Number(o) + by))
 
 function platform(id: string, x: number, y: number, w: number): Platform {
@@ -122,6 +144,7 @@ function setSolid(world: DemoWorld, p: Platform, solid: boolean) {
 /** Moves a platform, carrying him along with it if he's on it (his height follows it by itself). */
 function moveTo(world: DemoWorld, p: Platform, x: number, y: number) {
 	if (world.player.platform === p) world.player.x += x - p.x
+	p.moves = true
 	p.x = x
 	p.y = y
 }
@@ -132,11 +155,12 @@ function piece(
 	box: { x: number; y: number; w: number; h: number },
 	onEnterFrame: () => void,
 	draw: (ctx: CanvasRenderingContext2D, ox: number, oy: number) => void,
+	type = 'platform',
 ) {
 	return createController({
 		init: () => ({
 			id: `demo-${id}`,
-			type: 'platform',
+			type,
 			x: () => box.x,
 			y: () => box.y,
 			width: () => box.w,
@@ -227,6 +251,7 @@ function pianoKeys(world: DemoWorld, o: KeysOptions) {
 					continue
 				}
 				const on = world.player.platform === k.p
+				k.p.leaving = on ? o.give - k.stood : undefined
 				if (on) {
 					if (k.stood === 0) {
 						music.playNote('triangle', k.note, 0.22, 0.7)
@@ -300,7 +325,11 @@ function beatBlocks(world: DemoWorld, o: BeatOptions) {
 		o.id,
 		box,
 		() => {
-			const set = music.groove(o.every).count % o.sets
+			const g = music.groove(o.every)
+			const set = g.count % o.sets
+			// The set that's there goes at the end of its beats
+			const left = Math.max(0, Math.floor((1 - g.phase) * o.every * STEPS_PER_BEAT * music.STEP_SECONDS * 60))
+			for (const b of blocks) b.p.leaving = left
 			if (set !== showing) {
 				showing = set
 				for (const b of blocks) setSolid(world, b.p, b.set === set)
@@ -1679,6 +1708,996 @@ function otamatone(world: DemoWorld, perches: Perch[]) {
 	return [body, bubble]
 }
 
+// --- The mime, to see him ----------------------------------------------------------------
+
+/** How long each of his creeping steps takes, in ticks: slow. */
+const MIME_STEP_TICKS = 72
+/** How quickly he folds down low, or unfolds, a tick: slowly; and quicker, getting down to do something. */
+const MIME_FOLD = 0.012
+const MIME_FOLD_QUICK = 0.03
+/** The chances, at the end of a step, of him folding down to crawl, or getting back up. */
+const MIME_GO_LOW = 0.3
+const MIME_GET_UP = 0.35
+/** The chance of him freezing mid-step, how long for, in ticks, and how much quicker he finishes the step after. */
+const MIME_FREEZE = { chance: 0.4, least: 20, most: 55, snap: 2.2 }
+/**
+ * Now and then he rushes: a few steps all at once, no freezing, before going
+ * slow again. The chance of it at the end of a step, on his rounds, after
+ * Blip, and after Blip once he's this far off, catching up; how many steps;
+ * and how much quicker they are.
+ */
+const MIME_RUSH = { chance: 0.08, stalking: 0.22, far: 0.5, farFrom: 420, least: 2, most: 5, speed: 3 }
+/**
+ * Now and then, stood up and with room ahead, he goes up on his hands, walks
+ * on them a few steps and comes down off them. The chance of it when he'd
+ * step on, or turn round; how long kicking up, each step on his hands and
+ * coming down take, in
+ * ticks; and how many steps on them.
+ */
+const MIME_HANDSTAND = { chance: 0.2, kick: 54, step: 44, down: 110, least: 2, most: 5 }
+/** How often his head twitches over, a tick, and how far, in radians; more often frozen. */
+const MIME_TWITCH = { chance: 1 / 150, frozen: 1 / 25, least: 0.3, most: 0.65 }
+/** How near Blip has to be, in front of him, for him to come creeping after him. */
+const MIME_STALK = 300
+/**
+ * Once he's after Blip he never gives up. Far behind, now and then he bounds
+ * on after him in a long leap along his ground: once Blip's this far off, the
+ * chance of it each step, and the least and most far he'll bound. Boxed in
+ * with nowhere he can leap or reach to get after him, after this long, in
+ * ticks, he makes a giant leap that way, this far across, up and down at most.
+ */
+const MIME_BOUND = { from: 520, chance: 0.3, least: 160, most: 420 }
+const MIME_GIANT = { after: 70, across: 2400, up: 700, down: 1200 }
+/** How near, for him to lunge. */
+const MIME_LUNGE = 118
+/**
+ * His leaps, off the end of his ground to the next he can get to: how far
+ * across, up and down he'll go; how long he crouches first, in ticks; his
+ * gravity in the air; and how high he goes over the higher end, and more
+ * for each pixel across.
+ */
+const LEAP = { across: 700, up: 230, down: 320, crouch: 30, g: 0.32, over: 30, overPer: 0.12 }
+/**
+ * Where he can't leap, he reaches: winding up, his front arm shooting out,
+ * stretching as far as it has to, his glove grabbing the edge of the ground
+ * he's after, and the arm hauling him over to it, shrinking back as it
+ * goes. How far across, up and down he'll reach; how long he winds up, in
+ * ticks; how fast his hand flies out, a tick; how long he hangs on before
+ * he's hauled; how long the haul takes, least and a tick more for each
+ * pixel; and the chance he reaches over a gap he could have leapt, wider
+ * than this.
+ */
+const REACH = { across: 900, up: 420, down: 520, aim: 26, speed: 22, hold: 14, pull: 16, pullPer: 0.05, instead: 0.5, insteadFrom: 150 }
+/** How far in from the end of his ground his feet stay. */
+const MIME_EDGE = 24
+/**
+ * Besides the stages, what he'll stand on and leap to: demo pieces, moving or
+ * not, keys, lifts, shelves; at least this wide. One that's going (a beat
+ * block, a key giving way) he only leaps to with this many ticks to spare
+ * once he's there; on one, this long before it goes he leaps off, crouching
+ * only this long first. Falling with nothing to land on, this far under the
+ * ground he's lost, and springs back up onto the nearest ground.
+ */
+const MIME_GROUND = new Set(['stage', 'demo', 'tower', 'shelf', 'key', 'lift', 'paper', 'speaker'])
+const MIME_FOOTING = 12
+/** Leaping after Blip, the chance he hops on to the nearest thing on the way, not as far on as he can. */
+const MIME_HOP = 0.35
+const MIME_LEAVE = { spare: 50, react: 24, crouch: 10 }
+const MIME_FALL_LOST = 320
+/** How much higher or lower ground side by side with his can be, where they meet, and still be the same ground to walk on. */
+const SAME_GROUND = 14
+/** His lunge, in ticks: the tell (sinking, a hand drawn back), the snatch, out at full stretch, back up. */
+const LUNGE = { tell: 34, snatch: 9, out: 30, back: 40 }
+/** How far he skids forward, snatching. */
+const LUNGE_SKID = 26
+/** How near his palm has to come to Blip's middle to catch him. */
+const GRAB_REACH = 20
+/** How long he holds Blip before throwing him, in ticks, and how many jumps wriggle him free first. */
+const HOLD = { ticks: 210, wriggles: 6 }
+/** Where Blip's held, under the mime's palm: his middle in it. */
+const HELD_DROP = 17
+/** How far round from his palm his fingers' ends come, closed on Blip, and on a note. */
+const GRIP_ROUND = { blip: 12, note: 3 }
+/** How long he's off balance after Blip wriggles free, and before he'll lunge again. */
+const STAGGER_TICKS = 70
+const COOLDOWN_TICKS = 120
+/** His throw: the swing, and when in it he lets go. */
+const THROW = { ticks: 30, release: 8 }
+/**
+ * Now and then, Blip about but not after him (or out of his reach), he
+ * kneels and pulls a note up out of the music bar, looks at it, and throws
+ * it somewhere near, for Blip to pick up and send back. The chance of it
+ * when he'd decide what to do next; how long till he will again, in ticks;
+ * the most lying about; how near Blip has to be, to see it; how far he
+ * throws one, least and most.
+ */
+const MIME_PLUCK = { chance: 0.15, cooldown: 900, most: 2, near: 560, least: 80, far: 200 }
+/** How long each part of it takes, in ticks: kneeling (at least), the note coming up to his hand, getting up with it, looking at it. */
+const PLUCK = { kneel: 50, call: 40, lift: 44, look: 70 }
+/** A thrown note's flight, in ticks, and its gravity. */
+const NOTE_FLIGHT = { ticks: 46, g: 0.25 }
+/** How near Blip's middle has to come to a note to pick it up, and how high a note lying about floats. */
+const NOTE_REACH = 16
+const NOTE_FLOAT = 8
+/** How near Blip has to be for the static to start, how near for it at its worst, and how bad that is, short of in his hand. */
+const STATIC = { far: 360, near: 50, most: 0.75 }
+/** How grey the world goes while he's got Blip, and how quickly it drains, and comes back, a tick. */
+const GREY = { most: 0.92, drain: 0.06, back: 0.025 }
+
+/** A note he's pulled out of the music bar: a gold quaver, its head bottom left. */
+const NOTE_ROWS = [
+	'.......###....',
+	'.......#####..',
+	'.......###.##.',
+	'.......###..##',
+	'.......###..##',
+	'.......###.##.',
+	'.......###.#..',
+	'.......###....',
+	'...#######....',
+	'.#++######....',
+	'#++#######....',
+	'##########....',
+	'.#######--....',
+	'...#####......',
+]
+const NOTE_SIZE = { w: 14, h: 14 }
+/** Its gold, a glint ('+') and a shade ('-'). */
+const NOTE_COLOURS: Record<string, string> = { '#': art.GOLD, '+': art.GOLD_LIGHT, '-': '#c98a1c' }
+/** Held by its stem: its middle this far under his palm. */
+const NOTE_HELD = { x: -1, y: 5 }
+
+/** A note, its middle at (x, y) on screen: ink round it, gold, a glint on its head. */
+function drawNote(ctx: CanvasRenderingContext2D, x: number, y: number, twinkle = 0) {
+	const x0 = Math.round(x - NOTE_SIZE.w / 2)
+	const y0 = Math.round(y - NOTE_SIZE.h / 2)
+	const each = (paint: (px: number, py: number, c: string) => void) => NOTE_ROWS.forEach((row, py) => [...row].forEach((c, px) => c !== '.' && paint(x0 + px, y0 + py, c)))
+	ctx.fillStyle = art.INK
+	each((px, py) => ctx.fillRect(px - 1, py - 1, 3, 3))
+	each((px, py, c) => {
+		ctx.fillStyle = NOTE_COLOURS[c]
+		ctx.fillRect(px, py, 1, 1)
+	})
+	// Now and then a little star of a twinkle by its flag
+	if (twinkle > 0) {
+		const r = twinkle > 0.5 ? 2 : 1
+		ctx.fillStyle = art.GOLD_LIGHT
+		ctx.fillRect(x0 + NOTE_SIZE.w + 1 - r, y0 - 1, r * 2 + 1, 1)
+		ctx.fillRect(x0 + NOTE_SIZE.w + 1, y0 - 1 - r, 1, r * 2 + 1)
+	}
+}
+
+/**
+ * A note of his: coming up out of the music bar to his hand (from where on
+ * screen); in his hand; thrown, flying to where it'll land; lying about.
+ */
+interface MimeNote {
+	phase: 'rise' | 'held' | 'fly' | 'lying'
+	x: number
+	y: number
+	vx: number
+	vy: number
+	ticks: number
+	from: { x: number; y: number }
+	to: { x: number; y: number }
+}
+
+type MimeAct =
+	| { act: 'stand'; ticks: number }
+	| { act: 'creep'; ticks: number; dir: -1 | 1; kind: StepKind; prog: number; freezeAt: number; freeze: number; speed: number }
+	| { act: 'glass'; ticks: number }
+	| { act: 'lunge'; ticks: number; from: number; reach: number; skid: number; ends: [number, number] }
+	| { act: 'hold'; ticks: number }
+	| { act: 'stagger'; ticks: number }
+	| { act: 'throw'; ticks: number }
+	| { act: 'hands'; ticks: number; phase: 'kick' | 'walk' | 'down'; steps: number }
+	| { act: 'leap'; ticks: number; phase: 'crouch' | 'air'; from: { x: number; y: number }; to: { x: number; y: number; p: Platform }; air: number; vx: number; vy: number; miss: number; crouch: number; off: number }
+	| { act: 'fall'; ticks: number; vx: number; vy: number }
+	| { act: 'reach'; ticks: number; phase: 'aim' | 'shoot' | 'grab' | 'pull'; from: { x: number; y: number }; to: { x: number; y: number; p: Platform }; edge: { x: number; y: number }; shoot: number; pull: number; lift: number }
+	| { act: 'pluck'; ticks: number; phase: 'kneel' | 'call' | 'lift' | 'look' | 'throw'; note?: MimeNote }
+
+/**
+ * The mime, the bad guy: creeping about in long, slow side steps, silent,
+ * never the same twice: reaching, his knees up like an insect's, or knocked
+ * in the wrong way; now and then folding right down to crawl like a
+ * spider, his hands on the floor; freezing mid-step, then snapping through
+ * it; his head twitching over; rushing a few steps; or going over onto his
+ * hands, walking on them, and coming down. Come near and he creeps after
+ * Blip, and keeps after him wherever he goes, leaping gaps and up and down
+ * ledges, riding moving platforms and leaping off ones about to go; sinks and lunges, and snatches him up if his
+ * hand gets him; jump and jump to wriggle free before he throws him. Where
+ * he can't follow, he's in his glass box. Now and then he pulls a note out
+ * of the music bar and throws it somewhere near. The nearer him, the
+ * quieter the music; in his hand, the world goes grey.
+ */
+function mimePreview(world: DemoWorld, x0: number) {
+	const pl = world.player
+	/** Where his feet are planted, and on what: a stage, or a platform, moving or not, that'll hold him. */
+	let x = x0 + 50
+	let y = GY
+	let ground = world.platforms.find((p) => p.kind === 'stage' && x >= p.x && x <= p.x + p.w) as Platform
+	let facing: -1 | 1 = 1
+	let state: MimeAct = { act: 'stand', ticks: 0 }
+	let cooldown = 0
+	let pose: MimePose = standing(0)
+	/** Where he's drawn: his planted feet, or skidding in a lunge. */
+	let drawX = x
+	/** After Blip, wherever he goes, for good. */
+	let chasing = false
+	const towards = () => (pl.x > x ? 1 : -1)
+	const ahead = () => Math.abs(pl.x - x)
+	/** Blip not far above or below him: somewhere he could be got at. */
+	const level = () => pl.y > y - 160 && pl.y < y + 120
+	const go = (next: MimeAct) => (state = next)
+
+	/** The ground at `at` he could walk on to from his: his, or ground side by side with it, about as high where they meet. */
+	function walkable(at: number) {
+		if (at >= ground.x && at <= ground.x + ground.w) return ground
+		const meet = at < ground.x ? ground.x : ground.x + ground.w
+		for (const p of world.platforms) {
+			if (p.kind !== 'stage' || p === ground || at < p.x || at > p.x + p.w) continue
+			const end = at < ground.x ? p.x + p.w : p.x
+			if (Math.abs(end - meet) < 3 && Math.abs(world.topAt(p, meet) - world.topAt(ground, meet)) < SAME_GROUND) return p
+		}
+		return undefined
+	}
+	/** How far he can go that way along it, up to `most`, keeping his feet in from its end. */
+	function room(dir: -1 | 1, most = 400) {
+		let d = 0
+		while (d < most && walkable(x + dir * (d + 8 + MIME_EDGE))) d += 8
+		return Math.min(d, most)
+	}
+	/** Can he step on that way, and stay on his ground? */
+	const canStep = (dir: -1 | 1) => room(dir, CREEP_STEP) >= CREEP_STEP
+	/** On whatever ground he's on now, at its height there. */
+	function plant() {
+		ground = walkable(x) ?? ground
+		y = world.topAt(ground, x)
+	}
+	/** Where he'd land, leaping off the end of his ground that way (or reaching, with REACH): the nearest ground he can get to. */
+	function leapTo(dir: -1 | 1, range: { across: number; up: number; down: number } = LEAP, steady = range === REACH) {
+		let best: Landing | undefined
+		for (const to of landings(dir, range, steady)) if (!best || (to.x - x) * dir < (best.x - x) * dir) best = to
+		return best
+	}
+	type Landing = { x: number; y: number; p: Platform; near: number }
+	/** Everywhere he could land, leaping (or reaching) that way. */
+	function landings(dir: -1 | 1, range: { across: number; up: number; down: number }, steady: boolean) {
+		const all: Landing[] = []
+		for (const p of world.platforms) {
+			if (!footing(p) || p === ground) continue
+			// A hand grabs only an edge that stays put
+			if (steady && (p.moves || p.mover || p.leaving !== undefined)) continue
+			if (p.leaving !== undefined && p.leaving < LEAP.crouch + MIME_LEAVE.spare + 40) continue
+			const near = dir > 0 ? p.x : p.x + p.w
+			if ((near - x) * dir < 0) continue
+			const to = p.w < MIME_EDGE * 2 ? p.x + p.w / 2 : clamp(near + dir * (MIME_EDGE + 16), p.x + MIME_EDGE, p.x + p.w - MIME_EDGE)
+			const across = (to - x) * dir
+			const top = world.topAt(p, to)
+			if (across < 30 || across > range.across || y - top > range.up || top - y > range.down) continue
+			all.push({ x: to, y: top, p, near })
+		}
+		return all
+	}
+	/** Something he could stand on: a stage, or another solid platform, wide enough for his feet. */
+	function footing(p: Platform) {
+		return MIME_GROUND.has(p.kind) && p.w >= MIME_FOOTING && p.y > -1000
+	}
+	/** Where he'd land, leaping (or reaching) that way after Blip: only if Blip's gone on to there, or past it. */
+	function leapAfterTo(dir: -1 | 1, range: { across: number; up: number; down: number } = LEAP) {
+		const all = landings(dir, range, range === REACH).filter((to) => (pl.x - to.near) * dir >= -10)
+		if (!all.length) return undefined
+		// As far on after him as he can, mostly; now and then the nearest, a hop on to something on the way
+		all.sort((a, b) => (a.x - b.x) * dir)
+		return Math.random() < MIME_HOP ? all[0] : all[all.length - 1]
+	}
+	/** Off the end of his ground after Blip, leaping or reaching, if he can get to where Blip's gone. */
+	function goAfter(dir: -1 | 1) {
+		const leap = leapAfterTo(dir)
+		const reach = leapAfterTo(dir, REACH)
+		if (leap && !(reach && Math.abs(leap.x - x) > REACH.insteadFrom && Math.random() < REACH.instead)) return leapAfter(leap)
+		if (reach) return reachAfter(reach)
+		return false
+	}
+	/** Far behind Blip, maybe a long bound on along his ground after him. Whether he does. */
+	function bound() {
+		if (rush > 0 || ahead() < MIME_BOUND.from || Math.random() >= MIME_BOUND.chance) return false
+		const dir = towards()
+		const d = Math.min(room(dir, MIME_BOUND.most), ahead() - MIME_STALK / 2)
+		if (d < MIME_BOUND.least) return false
+		const to = x + dir * d
+		const p = walkable(to)
+		if (!p) return false
+		facing = dir
+		return leapAfter({ x: to, y: world.topAt(p, to), p, near: to })
+	}
+	/** His arm out to the edge of where he's going, grabbing it, and hauled over to it. */
+	function reachAfter(to: { x: number; y: number; p: Platform; near: number }) {
+		const dir = to.x > x ? 1 : -1
+		const edge = { x: to.near + dir * 5, y: world.topAt(to.p, to.near) - 3 }
+		const far = Math.hypot(edge.x - x, edge.y - (y - 80))
+		const across = Math.abs(to.x - x)
+		go({
+			act: 'reach',
+			ticks: 0,
+			phase: 'aim',
+			from: { x, y },
+			to,
+			edge,
+			shoot: Math.max(8, Math.round(far / REACH.speed)),
+			pull: Math.round(REACH.pull + across * REACH.pullPer + Math.abs(to.y - y) * REACH.pullPer),
+			// Up over the edge, not through it
+			lift: 20 + 0.35 * Math.max(0, y - to.y) + 0.05 * across,
+		})
+		return true
+	}
+	/** Leaping off the end of his ground to where he's going. */
+	function leapAfter(to: { x: number; y: number; p: Platform; near: number }, crouch = LEAP.crouch) {
+		lowTo = 1
+		const top = Math.min(y, to.y) - LEAP.over - LEAP.overPer * Math.abs(to.x - x)
+		const vy = -Math.sqrt(2 * LEAP.g * (y - top))
+		const air = Math.max(16, Math.round(-vy / LEAP.g + Math.sqrt((2 * (to.y - top)) / LEAP.g)))
+		// Where the arc ends up, to make up the difference over the flight
+		const miss = to.y - (y + vy * air + 0.5 * LEAP.g * air * air)
+		// No crouch, straight up and away (back up from under the world)
+		go({ act: 'leap', ticks: 0, phase: crouch > 0 ? 'crouch' : 'air', from: { x, y }, to, air, vx: (to.x - x) / air, vy, miss, crouch, off: to.x - to.p.x })
+		if (crouch === 0) low = lowTo = 0
+		return true
+	}
+
+	/** How far he's folded down, 0 standing to 1 crawling, and where he's going to. */
+	let low = 0
+	let lowTo = 0
+	/** His head, snapped over to one side, and for how long more. */
+	let twitch = 0
+	let twitchFor = 0
+	/** How many more steps he's rushing. */
+	let rush = 0
+	/** Ticks till he'll pull out another note, and the notes he has. */
+	let pluckCool = MIME_PLUCK.cooldown / 4
+	const notes: MimeNote[] = []
+	/** A creeping step: how it goes, chosen fresh each time, and whether he freezes in it, or rushes it. */
+	function step(dir: -1 | 1): MimeAct {
+		if (rush > 0) rush--
+		else if (Math.random() < (!chasing ? MIME_RUSH.chance : ahead() > MIME_RUSH.farFrom ? MIME_RUSH.far : MIME_RUSH.stalking)) {
+			rush = MIME_RUSH.least + Math.floor(Math.random() * (MIME_RUSH.most - MIME_RUSH.least + 1))
+		}
+		if (lowTo === 0 && Math.random() < MIME_GO_LOW) lowTo = 1
+		else if (lowTo === 1 && Math.random() < MIME_GET_UP) lowTo = 0
+		const r = Math.random()
+		// Knock-kneed only stood right up
+		const kind: StepKind = low === 0 && lowTo === 0 && r < 0.3 ? 'knock' : r < 0.6 ? 'high' : 'reach'
+		const freeze = rush === 0 && Math.random() < MIME_FREEZE.chance ? MIME_FREEZE.least + Math.random() * (MIME_FREEZE.most - MIME_FREEZE.least) : 0
+		return { act: 'creep', ticks: 0, dir, kind, prog: 0, freezeAt: 0.25 + Math.random() * 0.4, freeze: Math.round(freeze), speed: rush > 0 ? MIME_RUSH.speed : 1 }
+	}
+	/** How many steps on his hands there's room for ahead, kicking up and rolling out, up to the most he'll do. */
+	function handSteps() {
+		const most = MIME_HANDSTAND.least + Math.floor(Math.random() * (MIME_HANDSTAND.most - MIME_HANDSTAND.least + 1))
+		return Math.min(most, Math.floor((room(facing) + 20 - HANDS.kick - HANDS.down) / HANDS.step))
+	}
+	/** Maybe up on his hands: stood up, Blip not close, and room ahead. Whether he is. */
+	function handstand() {
+		if (rush > 0 || low > 0 || ahead() < MIME_LUNGE * 1.5 || Math.random() >= MIME_HANDSTAND.chance) return false
+		const steps = handSteps()
+		if (steps < MIME_HANDSTAND.least) return false
+		lowTo = 0
+		go({ act: 'hands', ticks: 0, phase: 'kick', steps })
+		return true
+	}
+	/** Maybe down to pull a note out of the music bar: Blip about to see it, and not many lying about. Whether he is. */
+	function pluck() {
+		if (pluckCool > 0 || rush > 0 || notes.length >= MIME_PLUCK.most || ahead() > MIME_PLUCK.near || Math.random() >= MIME_PLUCK.chance) return false
+		lowTo = 1
+		go({ act: 'pluck', ticks: 0, phase: 'kneel' })
+		return true
+	}
+	const lunge = () => go({ act: 'lunge', ticks: 0, from: x, reach: 1, skid: LUNGE_SKID, ends: [x - room(-1, 60), x + room(1, 60)] })
+	/** How far to reach, and to skid, for his palm to land on Blip where he is now. */
+	function aim() {
+		let best = { reach: 1, skid: LUNGE_SKID, miss: Infinity }
+		for (let reach = 0.3; reach <= 1.001; reach += 0.05) {
+			const hand = handOf(lunging(reach, 0), facing)
+			const skid = clamp((pl.x - (x + hand.x)) * facing, -LUNGE_SKID, LUNGE_SKID)
+			const miss = Math.hypot(x + facing * skid + hand.x - pl.x, y + hand.y - (pl.y - 23))
+			if (miss < best.miss - 1) best = { reach, skid, miss }
+		}
+		return best
+	}
+	/** What to do next, standing. */
+	function decide() {
+		const near = ahead() < MIME_STALK && level()
+		if (near) chasing = true
+		if (near && cooldown === 0 && ahead() < MIME_LUNGE) return lunge()
+		if (chasing) {
+			facing = towards()
+			if (canStep(facing)) return (near && handstand()) || bound() || go(step(facing))
+			// Off the end of his ground: after him, if he can get there; if not, he's boxed in
+			if (goAfter(facing)) return
+			return go({ act: 'glass', ticks: 0 })
+		}
+		// On his rounds: on to the end he's facing, a pause, and back; now and then, a note out of the music
+		if (pluck()) return
+		if (canStep(facing)) return handstand() || go(step(facing))
+		facing = facing === 1 ? -1 : 1
+		if (handstand()) return
+		return go(Math.random() < 0.5 ? { act: 'glass', ticks: -60 } : { act: 'stand', ticks: -50 })
+	}
+	/** A note he's thrown, or lying about: Blip picking it up sends it back to the music bar. */
+	function moveNotes() {
+		for (let i = notes.length - 1; i >= 0; i--) {
+			const n = notes[i]
+			n.ticks++
+			if (n.phase === 'fly') {
+				n.x += n.vx
+				n.vy += NOTE_FLIGHT.g
+				n.y += n.vy
+				if (n.ticks >= NOTE_FLIGHT.ticks) {
+					n.phase = 'lying'
+					n.x = n.to.x
+					n.y = n.to.y
+					n.ticks = 0
+					world.dust(n.x, n.y + NOTE_FLOAT)
+				}
+			}
+			if ((n.phase === 'fly' || n.phase === 'lying') && !pl.held && Math.hypot(pl.x - n.x, pl.y - 16 - n.y) < NOTE_REACH) {
+				world.collectNote(n.x, n.y)
+				notes.splice(i, 1)
+			}
+		}
+	}
+	/** Where his ground was last tick, to carry him along with it when it moves. */
+	let carry = { p: ground, x: ground.x }
+	/** His ground going from under him soon: off it, quick, after Blip if he can, or anywhere. Whether he is. */
+	function escape() {
+		const dir = towards()
+		const to = leapTo(dir) ?? leapTo(dir === 1 ? -1 : 1) ?? leapTo(dir, MIME_GIANT) ?? leapTo(dir === 1 ? -1 : 1, MIME_GIANT)
+		if (!to) return false
+		facing = to.x > x ? 1 : -1
+		return leapAfter(to, MIME_LEAVE.crouch)
+	}
+	/** Off his ground, with nothing under him: falling, till he lands on something. */
+	const fall = (vx = 0, vy = 0) => go({ act: 'fall', ticks: 0, vx, vy })
+	/** Fallen right out of the world: back up from under the nearest ground, in a leap. */
+	function recover() {
+		let best: { x: number; y: number; p: Platform; near: number } | undefined
+		for (const p of world.platforms) {
+			if (p.kind !== 'stage' || p.w < MIME_EDGE * 2) continue
+			const at = clamp(x, p.x + MIME_EDGE, p.x + p.w - MIME_EDGE)
+			if (!best || Math.abs(at - x) < Math.abs(best.x - x)) best = { x: at, y: world.topAt(p, at), p, near: at }
+		}
+		if (!best) return
+		y = best.y + MIME_FALL_LOST
+		leapAfter(best, 0)
+	}
+	/** Who's in his hands, or about to be: no leaping off in the middle of it. */
+	const busy = () => state.act === 'hold' || state.act === 'stagger' || state.act === 'throw'
+	const airborne = () => (state.act === 'leap' && state.phase === 'air') || (state.act === 'reach' && state.phase === 'pull') || state.act === 'fall'
+
+	function onEnterFrame() {
+		const t = world.tick()
+		state.ticks++
+		if (cooldown > 0) cooldown--
+		if (pluckCool > 0) pluckCool--
+		if (!airborne()) {
+			// Carried along on ground that moves, and where he's lunging
+			// from and to, or reaching from, with him
+			const dx = carry.p === ground ? ground.x - carry.x : 0
+			if (dx) {
+				x += dx
+				if (state.act === 'lunge') {
+					state.from += dx
+					state.ends = [state.ends[0] + dx, state.ends[1] + dx]
+				}
+				if (state.act === 'reach') state.from = { x: state.from.x + dx, y: state.from.y }
+			}
+			// His ground gone from under him: down he goes. Going soon: off it
+			if (!world.platforms.includes(ground) && !busy()) fall()
+			else if (ground.leaving !== undefined && ground.leaving <= MIME_LEAVE.react && !busy()) {
+				// Crouching to leap already: up and away before it goes
+				if (state.act === 'leap') state.crouch = Math.min(state.crouch, state.ticks + Math.max(1, ground.leaving - 2))
+				else escape()
+			}
+		}
+		if (!airborne()) plant()
+		carry = { p: ground, x: ground.x }
+		drawX = x
+		if (state.act !== 'creep' && state.act !== 'stand' && state.act !== 'glass' && state.act !== 'leap' && state.act !== 'pluck') lowTo = 0
+		// A rush is over once he stops
+		if (state.act !== 'creep') rush = 0
+		// Folding down or up, quicker in a rush, or getting down to leap or kneel
+		const quick = (state.act === 'leap' || state.act === 'pluck') && lowTo === 1
+		const fold = quick ? MIME_FOLD_QUICK : MIME_FOLD * (rush > 0 ? 2.5 : 1)
+		low = low < lowTo ? Math.min(lowTo, low + fold) : Math.max(lowTo, low - fold)
+		const frozen = state.act === 'creep' && state.freeze > 0 && state.prog >= state.freezeAt
+		if (twitchFor > 0) twitchFor--
+		else {
+			twitch = 0
+			if (Math.random() < (frozen ? MIME_TWITCH.frozen : MIME_TWITCH.chance)) {
+				twitch = (Math.random() < 0.5 ? -1 : 1) * (MIME_TWITCH.least + Math.random() * (MIME_TWITCH.most - MIME_TWITCH.least))
+				twitchFor = 8 + Math.round(Math.random() * 22)
+			}
+		}
+		switch (state.act) {
+			case 'stand': {
+				pose = standing(t, low)
+				if (ahead() < MIME_STALK && level()) facing = towards()
+				if (state.ticks > 20) decide()
+				break
+			}
+			case 'glass': {
+				// Up off the floor first
+				lowTo = 0
+				pose = low > 0 ? standing(t, low) : walled(t)
+				if (ahead() < MIME_STALK) facing = towards()
+				// Boxed in till Blip's somewhere he can get to, or gone off; a while boxed in, and he gets a note out to throw
+				const stuck = chasing && ahead() >= MIME_LUNGE && !canStep(towards()) && !leapAfterTo(towards(), REACH)
+				// He never gives up: a while boxed in, and a giant leap after him
+				const giant = stuck && state.ticks > MIME_GIANT.after && (leapAfterTo(towards(), MIME_GIANT) ?? leapTo(towards(), MIME_GIANT))
+				if (giant) {
+					facing = towards()
+					leapAfter(giant)
+					break
+				}
+				if (stuck && state.ticks > 200 && pluck()) break
+				if (state.ticks > 90 && !stuck) go({ act: 'stand', ticks: 0 })
+				else if (ahead() < MIME_LUNGE && level() && cooldown === 0) lunge()
+				break
+			}
+			case 'creep': {
+				// Slow, but now and then frozen stock still mid-step, then snapping through the rest of it
+				const was = state.prog
+				if (state.freeze > 0 && state.prog >= state.freezeAt) {
+					state.freeze--
+					if (state.freeze === 0) state.speed = MIME_FREEZE.snap
+				} else state.prog += state.speed / MIME_STEP_TICKS
+				const p = Math.min(1, state.prog)
+				pose = creeping(p, t, state.kind, low)
+				// A foot coming down
+				if (was < 0.4 && p >= 0.4) world.dust(x + facing * 30, y)
+				if (was < 0.97 && p >= 0.97) world.dust(x - facing * 4, y)
+				if (p >= 1) {
+					x += state.dir * CREEP_STEP
+					drawX = x
+					plant()
+					const next = step(state.dir)
+					pose = creeping(0, t, next.act === 'creep' ? next.kind : 'reach', low)
+					if (ahead() < MIME_STALK && level()) chasing = true
+					// Blip in reach: no more steps, the lunge
+					if (ahead() < MIME_LUNGE && level() && cooldown === 0 && towards() === facing) lunge()
+					else if (chasing && towards() !== facing) go({ act: 'stand', ticks: 10 })
+					else if (!chasing && pluck()) break
+					else if (handstand()) break
+					else if (chasing && towards() === state.dir && bound()) break
+					else if (canStep(state.dir) && (chasing || Math.random() < 0.85)) go(next)
+					else go({ act: 'stand', ticks: chasing ? 20 : 0 })
+				}
+				break
+			}
+			case 'reach': {
+				const R = state
+				facing = R.edge.x > R.from.x ? 1 : -1
+				// Where the edge is, from his feet, as he's drawn: facing left
+				const at = () => [(x - R.edge.x) * facing, R.edge.y - y] as const
+				if (R.phase === 'aim') {
+					// Winding up, sunk, his hand drawn back by his shoulder
+					pose = lunging(0, t, R.ticks / REACH.aim, low)
+					if (R.ticks >= REACH.aim) {
+						R.phase = 'shoot'
+						R.ticks = 0
+						low = lowTo = 0
+						music.playNote('pluck', 'C3', 0.12, 0.25)
+					}
+				} else if (R.phase === 'shoot') {
+					// Out it goes, stretching all the way to the edge
+					const k = R.ticks / R.shoot
+					pose = aimArm(lunging(0.55, t), ...at(), 1 - (1 - Math.min(1, k)) ** 2)
+					if (k >= 1) {
+						R.phase = 'grab'
+						R.ticks = 0
+						world.dust(R.edge.x, R.edge.y + 3)
+						if (ahead() < 400) world.shake(3)
+						music.playNote('sub', 'C2', 0.2, 0.2)
+					}
+				} else if (R.phase === 'grab') {
+					// Got it: a tug or two
+					pose = aimArm(lunging(0.55 + 0.12 * Math.sin(R.ticks * 0.9), t), ...at(), 1)
+					if (R.ticks >= REACH.hold) {
+						R.phase = 'pull'
+						R.ticks = 0
+					}
+				} else {
+					// Hauled after it, quicker and quicker, folded up, the arm shrinking back
+					const k = Math.min(1, R.ticks / R.pull)
+					const e = k * k
+					x = R.from.x + (R.to.x - R.from.x) * e
+					y = R.from.y + (R.to.y - R.from.y) * e - Math.sin(Math.PI * e) * R.lift
+					drawX = x
+					pose = aimArm(leaping(0.3 + 0.4 * e, t), ...at(), 1)
+					if (k >= 1) {
+						x = drawX = R.to.x
+						y = R.to.y
+						ground = R.to.p
+						low = 0.75
+						lowTo = 0
+						world.dust(x - 14, y)
+						world.dust(x + 14, y)
+						pose = standing(t, low)
+						go({ act: 'stand', ticks: -30 })
+					}
+				}
+				break
+			}
+			case 'fall': {
+				// Down, till he lands on something under him, or he's lost
+				const F = state
+				const was = y
+				F.vy = Math.min(F.vy + LEAP.g, 9)
+				x += F.vx
+				y += F.vy
+				drawX = x
+				pose = leaping(0.7, t)
+				const under = world.platforms.find((p) => footing(p) && x >= p.x && x <= p.x + p.w && world.topAt(p, x) >= was - 1 && world.topAt(p, x) <= y)
+				if (under) {
+					ground = under
+					y = world.topAt(under, x)
+					low = 0.75
+					lowTo = 0
+					world.dust(x - 14, y)
+					world.dust(x + 14, y)
+					pose = standing(t, low)
+					go({ act: 'stand', ticks: -20 })
+				} else if (y > GY + MIME_FALL_LOST) recover()
+				break
+			}
+			case 'leap': {
+				const L = state
+				if (L.phase === 'crouch') {
+					// Down low, gathering, staring at where he's going
+					facing = L.to.x > x ? 1 : -1
+					pose = standing(t, low)
+					if (L.ticks >= L.crouch) {
+						// Where he's going to may have moved while he crouched
+						L.from = { x, y }
+						const ax = L.to.p.x + L.off
+						L.vx = (ax - x) / L.air
+						L.miss = L.to.y - (y + L.vy * L.air + 0.5 * LEAP.g * L.air * L.air)
+						L.phase = 'air'
+						L.ticks = 0
+						low = lowTo = 0
+						world.dust(x - facing * 10, y)
+						world.dust(x + facing * 10, y)
+					}
+					break
+				}
+				// Up and over, landing crouched, and slowly up. Where he's
+				// landing moving, he follows it, coming down on it
+				const k = L.ticks / L.air
+				const lx = L.to.p.x + L.off
+				const ly = world.topAt(L.to.p, lx)
+				const ax = L.from.x + L.vx * L.air
+				x = L.from.x + L.vx * L.ticks + (lx - ax) * k
+				y = L.from.y + L.vy * L.ticks + 0.5 * LEAP.g * L.ticks * L.ticks + L.miss * k + (ly - L.to.y) * k
+				drawX = x
+				pose = leaping(k, t)
+				if (L.ticks >= L.air && !world.platforms.includes(L.to.p)) {
+					// It went before he got there: on down past where it was
+					fall(L.vx, L.vy + LEAP.g * L.air)
+					break
+				}
+				if (L.ticks >= L.air) {
+					x = drawX = lx
+					y = ly
+					ground = L.to.p
+					low = 0.75
+					lowTo = 0
+					world.dust(x - 14, y)
+					world.dust(x + 14, y)
+					if (ahead() < 400) world.shake(4)
+					pose = standing(t, low)
+					go({ act: 'stand', ticks: -30 })
+				}
+				break
+			}
+			case 'hands': {
+				const H = MIME_HANDSTAND
+				if (state.phase === 'kick') {
+					// Over onto his hands
+					const k = state.ticks / H.kick
+					pose = kickingUp(k, t)
+					if (state.ticks === Math.round(H.kick * 0.6)) world.dust(x + facing * (HANDS.kick + 10), y)
+					if (k >= 1) {
+						x += facing * HANDS.kick
+						drawX = x
+						state.phase = 'walk'
+						state.ticks = 0
+						pose = handWalking(0, t)
+					}
+				} else if (state.phase === 'walk') {
+					// Along on them, a hand at a time; Blip coming near, he's off them
+					const p = state.ticks / H.step
+					pose = handWalking(p, t)
+					if (state.ticks === Math.round(H.step * 0.45)) world.dust(x + facing * 22, y)
+					if (p >= 1) {
+						x += facing * HANDS.step
+						drawX = x
+						state.steps--
+						state.ticks = 0
+						if (state.steps <= 0 || ahead() < MIME_LUNGE) state.phase = 'down'
+						pose = state.phase === 'down' ? steppingDown(0, t) : handWalking(0, t)
+					}
+				} else {
+					// Down off his hands, his legs slowly over, landing crouched, and up
+					const k = state.ticks / H.down
+					pose = steppingDown(k, t)
+					if (state.ticks === Math.round(H.down * 0.62)) world.dust(x + facing * (HANDS.down + 6), y)
+					if (k >= 1) {
+						x += facing * HANDS.down
+						drawX = x
+						pose = standing(t)
+						go({ act: 'stand', ticks: 0 })
+					}
+				}
+				break
+			}
+			case 'pluck': {
+				const P = state
+				const note = P.note
+				lowTo = P.phase === 'kneel' || P.phase === 'call' ? 1 : 0
+				if (P.phase === 'kneel') {
+					// Down on the floor, his hand flat on it
+					pose = standing(t, low)
+					if (P.ticks >= PLUCK.kneel && low >= 1) {
+						// And out of the music bar under it comes a note, up to his hand
+						const hand = handOf(pose, facing)
+						const v = world.view()
+						const from = world.takeNote(x + hand.x - v.x)
+						const n: MimeNote = { phase: 'rise', x: x + hand.x, y: y + hand.y, vx: 0, vy: 0, ticks: 0, from, to: { x: 0, y: 0 } }
+						notes.push(n)
+						P.note = n
+						P.phase = 'call'
+						P.ticks = 0
+						music.playNote('bell', 'B5', 0.04, 0.3)
+					}
+				} else if (P.phase === 'call') {
+					// His fingers drumming on the floor, calling it up
+					pose = standing(t, low)
+					pose.angles.gloveL = (pose.angles.gloveL ?? 0) + Math.sin(t * 0.9) * 0.25
+					if (P.ticks >= PLUCK.call) {
+						if (note) note.phase = 'held'
+						P.phase = 'lift'
+						P.ticks = 0
+						music.playNote('pluck', 'G3', 0.15, 0.2)
+					}
+				} else if (P.phase === 'lift') {
+					// Up with it, held up by his face
+					const k = P.ticks / PLUCK.lift
+					pose = blendPose(standing(t, low), holding(1, t * 0.3), smooth(k))
+					if (k >= 1) {
+						P.phase = 'look'
+						P.ticks = 0
+					}
+				} else if (P.phase === 'look') {
+					// Turning it over, his head on one side, looking at it
+					pose = holding(1, t * 0.3)
+					pose.angles.head = (pose.angles.head ?? 0) + 0.35 + Math.sin(P.ticks * 0.09) * 0.12
+					if (P.ticks >= PLUCK.look) {
+						// Which way: either, as long as there's room to throw it
+						if (Math.random() < 0.5) facing = facing === 1 ? -1 : 1
+						if (room(facing, MIME_PLUCK.least) < MIME_PLUCK.least) facing = facing === 1 ? -1 : 1
+						P.phase = 'throw'
+						P.ticks = 0
+					}
+				} else {
+					// Thrown away, somewhere near, along his ground
+					const k = P.ticks / THROW.ticks
+					pose = lunging(0.75 * Math.sin(Math.PI * Math.min(1, k * 1.6)) + 0.25 * (1 - k), t)
+					if (note && P.ticks === THROW.release) {
+						const hand = handOf(pose, facing)
+						const far = MIME_PLUCK.least + Math.random() * (MIME_PLUCK.far - MIME_PLUCK.least)
+						const tx = x + facing * Math.max(20, room(facing, far))
+						const ty = world.topAt(walkable(tx) ?? ground, tx) - NOTE_FLOAT
+						note.phase = 'fly'
+						note.ticks = 0
+						note.x = x + hand.x + NOTE_HELD.x
+						note.y = y + hand.y + NOTE_HELD.y
+						note.to = { x: tx, y: ty }
+						note.vx = (tx - note.x) / NOTE_FLIGHT.ticks
+						note.vy = (ty - note.y - 0.5 * NOTE_FLIGHT.g * NOTE_FLIGHT.ticks * NOTE_FLIGHT.ticks) / NOTE_FLIGHT.ticks
+						P.note = undefined
+					}
+					if (P.ticks >= THROW.ticks) {
+						pluckCool = MIME_PLUCK.cooldown
+						go({ act: 'stand', ticks: 0 })
+					}
+				}
+				// In his hand, or coming up to it
+				if (P.note) {
+					const hand = handOf(pose, facing)
+					P.note.x = x + hand.x
+					P.note.y = y + hand.y
+				}
+				break
+			}
+			case 'lunge': {
+				const { tell, snatch, out, back } = LUNGE
+				const k = state.ticks
+				// Winding up, sunk and his hand drawn back, then the snatch, at where Blip is
+				let reach: number
+				let cock = 0
+				if (k < tell) {
+					facing = towards()
+					reach = 0
+					cock = k / tell
+				} else if (k < tell + snatch) {
+					if (k === tell) Object.assign(state, aim())
+					reach = ((k - tell) / snatch) * state.reach
+					cock = 1
+				} else if (k < tell + snatch + out) reach = state.reach
+				else reach = state.reach * Math.max(0, 1 - (k - tell - snatch - out) / back)
+				pose = lunging(reach, t, cock, low)
+				// Sprung up out of any crouch by the end of the snatch
+				if (k === tell + snatch) low = lowTo = 0
+				// He skids in the snatch, and stays where he ends up, on his ground
+				const skid = state.skid * Math.min(1, Math.max(0, (k - tell) / snatch))
+				x = clamp(state.from + facing * skid, state.ends[0], state.ends[1])
+				drawX = x
+				if (k === tell) music.playNote('sub', 'C2', 0.2, 0.2)
+				if (k >= tell && k < tell + snatch + out && !pl.held && pl.hurt === 0) {
+					const hand = handOf(pose, facing)
+					const hx = x + hand.x
+					const hy = y + hand.y
+					if (Math.hypot(pl.x - hx, pl.y - 23 - hy) < GRAB_REACH) {
+						pl.held = { x: hx, y: hy + HELD_DROP, wriggles: 0 }
+						low = lowTo = 0
+						world.shake(6)
+						go({ act: 'hold', ticks: 0 })
+						break
+					}
+				}
+				if (k >= tell + snatch + out + back) {
+					cooldown = COOLDOWN_TICKS
+					go({ act: 'stand', ticks: 0 })
+				}
+				break
+			}
+			case 'hold': {
+				const held = pl.held
+				if (!held) {
+					go({ act: 'stand', ticks: 0 })
+					break
+				}
+				// Lifting him up beside his face, shaking him, harder as he wriggles
+				const up = Math.min(1, state.ticks / 24)
+				pose = holding(up, t * (1 + held.wriggles * 0.25))
+				const hand = handOf(pose, facing)
+				held.x = x + hand.x
+				held.y = y + hand.y + HELD_DROP
+				if (held.wriggles >= HOLD.wriggles) {
+					// Free: he drops down and off, the mime reeling
+					pl.held = null
+					pl.vx = -facing * 2.5
+					pl.vy = -4.5
+					pl.hurt = 40
+					world.dust(held.x, held.y)
+					cooldown = COOLDOWN_TICKS + STAGGER_TICKS
+					go({ act: 'stagger', ticks: 0 })
+				} else if (state.ticks >= HOLD.ticks) go({ act: 'throw', ticks: 0 })
+				break
+			}
+			case 'throw': {
+				// His arm swung down and out, letting go of him on the way
+				const k = state.ticks / THROW.ticks
+				pose = lunging(0.75 * Math.sin(Math.PI * Math.min(1, k * 1.6)) + 0.25 * (1 - k), t)
+				const held = pl.held
+				if (held && state.ticks < THROW.release) {
+					const hand = handOf(pose, facing)
+					held.x = x + hand.x
+					held.y = y + hand.y + HELD_DROP
+				}
+				if (held && state.ticks >= THROW.release) {
+					pl.held = null
+					const hearts = pl.hearts
+					world.hurt(x)
+					// Flung away, unless that was his last heart and he's back at the start
+					if (pl.hearts < hearts) {
+						pl.vx = facing * 5.5
+						pl.vy = -6.5
+					}
+					world.shake(10)
+				}
+				if (state.ticks >= THROW.ticks) {
+					cooldown = COOLDOWN_TICKS
+					go({ act: 'stand', ticks: 0 })
+				}
+				break
+			}
+			case 'stagger': {
+				// Reeling back, waving his arms, then steadying
+				const k = state.ticks / STAGGER_TICKS
+				const wobble = Math.sin(state.ticks * 0.5) * (1 - k)
+				const base = standing(t)
+				pose = {
+					...base,
+					x: 4 * (1 - k),
+					angles: { ...base.angles, body: 0.18 * wobble, head: -0.2 * wobble, upperArmL: 0.9 * (1 - k) + wobble * 0.3, upperArmR: -0.9 * (1 - k) - wobble * 0.3, beret: 0.3 * wobble },
+				}
+				if (state.ticks >= STAGGER_TICKS) go({ act: 'stand', ticks: 0 })
+				break
+			}
+		}
+		// His head snapped over, sudden, his beret jolted the other way
+		if (twitch && (state.act === 'creep' || state.act === 'stand' || state.act === 'glass')) {
+			pose = { ...pose, angles: { ...pose.angles, head: (pose.angles.head ?? 0) + twitch, beret: (pose.angles.beret ?? 0) - twitch * 0.4 } }
+		}
+		moveNotes()
+		// Round him, and his arm if it's out
+		const out = state.act === 'reach' && state.phase !== 'aim' ? state.edge : { x: drawX, y }
+		box.x = Math.round(Math.min(drawX, out.x)) - 180
+		box.w = Math.round(Math.abs(drawX - out.x)) + 360
+		box.y = Math.round(Math.min(y, out.y)) - 250
+		box.h = Math.round(Math.abs(y - out.y)) + 260
+		// Mimes work in silence: the nearer Blip, the quieter the music; and in his hand, the world drains of colour
+		music.hush(pl.held ? 1 : 1 - (ahead() - 70) / 260)
+		// And where the music was, static: crackling, stuttering, the nearer the worse; worst in his hand
+		glitch(pl.held ? 1 : clamp(1 - (ahead() - STATIC.near) / (STATIC.far - STATIC.near), 0, 1) * STATIC.most)
+		grey = pl.held ? Math.min(GREY.most, grey + GREY.drain) : Math.max(0, grey - GREY.back)
+	}
+	let grey = 0
+	/** What his front hand's closed round, if anything, and how far round it his fingers go. */
+	function gripping() {
+		if (state.act === 'hold' || (state.act === 'throw' && pl.held)) return GRIP_ROUND.blip
+		if (state.act === 'pluck' && state.note?.phase === 'held') return GRIP_ROUND.note
+		return 0
+	}
+	/** His front glove closed: round something, or on an edge he's grabbed. */
+	function fist() {
+		return gripping() > 0 || (state.act === 'reach' && (state.phase === 'grab' || state.phase === 'pull'))
+	}
+	const box = { x: 0, y: 0, w: 360, h: 260 }
+	const mime = piece('mime', box, onEnterFrame, (ctx, ox, oy) => drawMime(ctx, drawX - ox, y - oy, pose, facing, fist()), 'enemy')
+	// Over everything, Blip and the music bar too: his notes, and his fingers' ends over what he's holding
+	const over = createController({
+		init: () => ({ id: 'demo-mime-over', type: 'hud', x: () => 0, y: () => 0, width: () => world.view().w, height: () => world.view().h, parallax: () => 0 }),
+		draw: ({ ctx }) => {
+			const v = world.view()
+			for (const n of notes) {
+				const bob = n.phase === 'lying' ? Math.round(Math.sin(n.ticks * 0.08) * 1.5) : 0
+				if (n.phase === 'held') drawNote(ctx, n.x - v.x + NOTE_HELD.x, n.y - v.y + NOTE_HELD.y)
+				else if (n.phase !== 'rise') drawNote(ctx, n.x - v.x, n.y - v.y + bob, n.phase === 'lying' ? Math.max(0, Math.sin(n.ticks * 0.07) * 3 - 2) : 0)
+				else {
+					// Out of the bar, up to his hand, where it is now
+					const k = smooth(n.ticks / PLUCK.call)
+					const tx = n.x - v.x + NOTE_HELD.x
+					const ty = n.y - v.y + NOTE_HELD.y
+					drawNote(ctx, n.from.x + (tx - n.from.x) * k, n.from.y + (ty - n.from.y) * k - 14 * Math.sin(Math.PI * k))
+				}
+			}
+			const round = gripping()
+			if (round) drawGrip(ctx, drawX - v.x, y - v.y, pose, facing, round)
+		},
+	})
+	// The world, drained of colour while he's got Blip: everything under Blip goes grey
+	const drain = createController({
+		init: () => ({
+			id: 'demo-mime-grey',
+			type: 'puff',
+			x: () => world.view().x,
+			y: () => world.view().y,
+			width: () => world.view().w,
+			height: () => world.view().h,
+		}),
+		draw: ({ ctx }) => {
+			if (grey < 0.01) return
+			const v = world.view()
+			ctx.globalCompositeOperation = 'saturation'
+			ctx.globalAlpha = grey
+			ctx.fillStyle = '#808080'
+			ctx.fillRect(0, 0, v.w, v.h)
+		},
+	})
+	return [mime, over, drain]
+}
+
 // --- The strip, laid out left to right -------------------------------------------------
 
 interface Stage {
@@ -1688,7 +2707,7 @@ interface Stage {
 }
 const stages: Stage[] = []
 const signs: { id: string; text: string; x: number; y?: number }[] = []
-const pieces: ((world: DemoWorld) => Controller)[] = []
+const pieces: ((world: DemoWorld) => Controller | Controller[])[] = []
 /** They start where the level's floor ends, under the riser, and carry it on. */
 const LEVEL_FLOOR = STAGES[STAGES.length - 1]
 let at = Math.round(wx(LEVEL_FLOOR.x + LEVEL_FLOOR.w / 2))
@@ -1708,6 +2727,13 @@ function pit(w: number, id: string, text: string, make: (world: DemoWorld, x: nu
 }
 
 const DEMO_SIGN = ground(260) + 110
+
+// The mime, the bad guy to come, pacing
+{
+	const x = ground(360)
+	signs.push({ id: 'mime', text: 'THE MIME', x: x - 40 })
+	pieces.push((world) => mimePreview(world, x))
+}
 
 // 1. Piano keys, then scale stairs
 const SCALE = ['C4', 'D4', 'E4', 'F4', 'G4', 'A4', 'B4', 'C5', 'D5', 'E5', 'F5', 'G5', 'A5', 'B5']
@@ -1847,16 +2873,9 @@ export function startAt(player: DemoPlayer) {
 }
 
 export function build(world: DemoWorld) {
-	stages.forEach((s, i) => {
-		world.addStage(s.x, s.w, s.y)
-		// A ledge over the ground beside it has sides he can't walk through
-		const before = stages[i - 1]
-		const after = stages[i + 1]
-		if (before && s.y < before.y && before.x + before.w === s.x) world.addWall(s.x, s.y, GY + 400, 'right')
-		if (after && s.y < after.y && after.x === s.x + s.w) world.addWall(s.x + s.w, s.y, GY + 400, 'left')
-		if (before && before.x + before.w < s.x && s.y < GY) world.addWall(s.x, s.y, GY + 400, 'right')
-	})
-	world.addController(demoZoneSign(DEMO_SIGN), ...pieces.map((make) => make(world)), ...signs.map((s) => plaque(s.id, s.text, s.x, s.y)), ...otamatone(world, perches))
+	// Their sides, where they show, are walls, added with every other stage's
+	for (const s of stages) world.addStage(s.x, s.w, s.y)
+	world.addController(demoZoneSign(DEMO_SIGN), ...pieces.flatMap((make) => make(world)), ...signs.map((s) => plaque(s.id, s.text, s.x, s.y)), ...otamatone(world, perches))
 }
 
 /** A big sign over the way in: DEMO ZONE, a note either side. */
