@@ -102,7 +102,22 @@ export const PORTRAIT = { feet: { x: 26, y: 66 }, box: { x: 6, y: 4, w: 42, h: 5
  * FOREST: the music's gone, and the forest with it: the folk fading, lying
  * where they were, greyed and too tired to go about; the critters still.
  */
-export const ruin = { on: false }
+export const ruin = { on: false, quake: 0 }
+
+/** How hard the ground has to shake for the folk to stop what they're doing and brace. */
+export const BRACE = 3
+/**
+ * Shaken by the quake (`ruin.quake`, how hard): how far off where it is this
+ * tick, across, and up off the ground (`hops`: bounced off it now and then);
+ * `seed` its own, so they don't all shake as one.
+ */
+export function shaken(t: number, seed: number, hops = true) {
+	const q = ruin.quake
+	if (q < 1) return { x: 0, y: 0 }
+	const x = Math.round(Math.sin(t * 2.3 + seed) * Math.min(2, q / 8))
+	const y = hops ? Math.round(Math.max(0, Math.sin(t * 0.45 + seed * 1.7)) * Math.min(5, q / 4)) : 0
+	return { x, y }
+}
 
 export interface ResidentWorld {
 	player: { x: number; y: number }
@@ -744,6 +759,8 @@ export function resident(world: ResidentWorld, id: string, r: Resident) {
 	const tune: { x: number; y: number; age: number; drift: number }[] = []
 	let lastCount = -1
 	let t = Math.floor(Math.random() * 1000)
+	/** Its own, so it shakes in the quake not quite as the rest do. */
+	const seed = hashOf(id) % 100
 
 	const head = () => ({ x: x - facing * 2, y: y - (fallen ? bodies[0].leg - 3 : 0) - (bodies[0].s < 1 ? 38 : 52) - (r.wear?.some((w) => w === 'tophat') ? 4 : 0) })
 	const speaker = r.says ? world.say(id, r.says, head) : null
@@ -783,7 +800,12 @@ export function resident(world: ResidentWorld, id: string, r: Resident) {
 		}
 		blink = Math.max(0, blink - 1)
 		const near = Math.abs(pl.x - x) < PACE.turn.x && Math.abs(pl.y - y) < PACE.turn.y
-		if (doing.what === 'walk') {
+		// The ground shaking: stood still (or holding on to its ladder) where it is, bracing
+		// (in a lift, it goes on with it)
+		const bracing = ruin.quake > BRACE && !commuter
+		if (bracing) {
+			// Nothing
+		} else if (doing.what === 'walk') {
 			if (stopped > 0) {
 				stopped--
 				// Off again, to its far end
@@ -828,7 +850,7 @@ export function resident(world: ResidentWorld, id: string, r: Resident) {
 				facing = commuter.facing
 			}
 		}
-		walking = commuter ? commuter.moving : doing.what === 'walk' && stopped === 0
+		walking = commuter ? commuter.moving : doing.what === 'walk' && stopped === 0 && !bracing
 		// Stood still, it turns to Blip as he comes by, a moment after he's passed it
 		const still = !walking && !(doing.what === 'climb' && stopped === 0)
 		if (still && near) {
@@ -840,7 +862,7 @@ export function resident(world: ResidentWorld, id: string, r: Resident) {
 			}
 		}
 		// A tune: a note up off it on every other beat
-		if (doing.what === 'play' && beat.count !== lastCount) {
+		if (doing.what === 'play' && beat.count !== lastCount && !bracing) {
 			lastCount = beat.count
 			if (beat.count % 2 === 0) tune.push({ x: 0, y: 0, age: 0, drift: Math.random() * Math.PI * 2 })
 		}
@@ -965,9 +987,10 @@ export function resident(world: ResidentWorld, id: string, r: Resident) {
 			})
 		}
 		sg.drawImage(body, 0, drop - lift)
-		// Eyes, looking at Blip
-		const lx = Math.abs(pl.x - x) < 12 ? 0 : Math.sign(pl.x - x) === facing ? -1 : 1
-		const ly = Math.max(-2, Math.min(2, Math.round((pl.y - 20 - y) / 50)))
+		// Eyes, looking at Blip; in the quake, darting about
+		const scared = ruin.quake > BRACE
+		const lx = scared ? Math.round(Math.sin(t * 0.21 + seed)) : Math.abs(pl.x - x) < 12 ? 0 : Math.sign(pl.x - x) === facing ? -1 : 1
+		const ly = scared ? -1 : Math.max(-2, Math.min(2, Math.round((pl.y - 20 - y) / 50)))
 		for (const b of bodies) {
 			const e = eyesOf(b)
 			const oy = drop - lift
@@ -1018,6 +1041,9 @@ export function resident(world: ResidentWorld, id: string, r: Resident) {
 	}
 
 	function draw(ctx: Ctx) {
+		// Shaken by the quake, bounced off the ground (not off its ladder)
+		const jolt = shaken(t, seed, !(doing.what === 'climb' && stopped === 0))
+		ctx.translate(jolt.x, -jolt.y)
 		if (fallen) {
 			drawFallen(ctx)
 			return

@@ -261,6 +261,11 @@ export function build(world: ForestWorld) {
 	})
 	for (const d of LADDERS) world.addLadder(X(d.x), Y(d.top), Y(d.bottom))
 	const lifts = LIFTS.map((l, i) => lift(world, `lift-${i}`, l))
+	// Up on top of each lift's beam, over its wheel, to stand on
+	LIFTS.forEach((l, i) => {
+		const b = beamOf(l)
+		flat(`lift-beam-${i}`, b.from, b.to, b.y)
+	})
 	// Nothing past its ends
 	world.addWall(START, Y(-400), Y(LEVEL_H + 400), 'left')
 	// The great trunk at the near end: its face, and its roots low down, spreading out at the floor
@@ -1541,13 +1546,17 @@ type Lift = (typeof LIFTS)[number]
 /** A lift's wheel, on a beam out from its tree, high over its top stop: the rope down to its basket's middle off one side, the counterweight's off the other. */
 const wheelOf = (l: Lift) => ({ x: l.x + l.w / 2 - 14, y: l.top - 64, r: 14 })
 
-/** The beam a lift's wheel hangs from, out from its tree's trunk, on a strut. */
-function liftBeam(ctx: CanvasRenderingContext2D, l: Lift) {
+/** The beam a lift's wheel hangs from: from over the wheel's far side into its tree's trunk; its top. */
+const beamOf = (l: Lift) => {
 	const t = TREES[l.tree]
 	const wheel = wheelOf(l)
-	const from = wheel.x - 14
-	const to = t.x - t.w / 2 + 10
-	const y = wheel.y - 22
+	return { from: wheel.x - 14, to: t.x - t.w / 2 + 10, y: wheel.y - 22 }
+}
+
+/** The beam a lift's wheel hangs from, out from its tree's trunk, on a strut. */
+function liftBeam(ctx: CanvasRenderingContext2D, l: Lift) {
+	const wheel = wheelOf(l)
+	const { from, to, y } = beamOf(l)
 	ctx.fillStyle = COLOUR.woodDark
 	art.drawLine(ctx, to - 34, y + 5, to - 2, y + 30, 3)
 	fill(ctx, art.INK, from, y, to - from, 7)

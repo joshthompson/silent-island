@@ -10,7 +10,7 @@
 		"typecheck": "tsc --noEmit"
 	},
 	"dependencies": {
-		"scoopjs": "npm:@joshthompson/scoopjs@^0.7.0",
+		"scoopjs": "npm:@joshthompson/scoopjs@^0.8.0",
 		"solid-js": "^1.9.21"
 	},
 	"devDependencies": {

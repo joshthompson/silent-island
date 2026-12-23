@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       scoopjs:
-        specifier: npm:@joshthompson/scoopjs@^0.7.0
-        version: '@joshthompson/scoopjs@0.7.0(solid-js@1.9.21)'
+        specifier: npm:@joshthompson/scoopjs@^0.8.0
+        version: '@joshthompson/scoopjs@0.8.0(solid-js@1.9.21)'
       solid-js:
         specifier: ^1.9.21
         version: 1.9.21
@@ -108,8 +108,8 @@ packages:
     resolution: {integrity: sha512-Ba/6lOf3owPUZdMZL2e28M8VRCJ9MTC8Kni0sIdTAneihvp+frPRIuVDBMktmpx2Wpk74ZH7OYQ+SZq+KN58Kg==}
     engines: {node: '>=6.9.0'}
 
-  '@joshthompson/scoopjs@0.7.0':
-    resolution: {integrity: sha512-YpVGnbYfb55bH+INsz95+Rs2UpS0Q+vUercvoDwt0a15O/jfcBNUyhGB6r71LNkl6Drbo/rQEBxAN4H0/N1LEw==, tarball: https://npm.pkg.github.com/download/@joshthompson/scoopjs/0.7.0/6d4c53378d257977a36d4442b85100b993520e45}
+  '@joshthompson/scoopjs@0.8.0':
+    resolution: {integrity: sha512-+EGB4m5a/AvaniuH5IpiHJEMUOmpdcpteLQ2N+Zn10Lxqv3m2I5TmkiLr1dXNZ2vn21/p/JmqEY+/4nnNOkOTQ==, tarball: https://npm.pkg.github.com/download/@joshthompson/scoopjs/0.8.0/40ecf8c6207f580f1c04a18d7b930f3ea61e1432}
     peerDependencies:
       solid-js: ^1.9.0
 
@@ -679,7 +679,7 @@ snapshots:
       '@babel/helper-string-parser': 7.29.20
       '@babel/helper-validator-identifier': 7.29.20
 
-  '@joshthompson/scoopjs@0.7.0(solid-js@1.9.21)':
+  '@joshthompson/scoopjs@0.8.0(solid-js@1.9.21)':
     dependencies:
       solid-js: 1.9.21
 

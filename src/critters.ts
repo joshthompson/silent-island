@@ -12,7 +12,7 @@
  */
 import { createController } from 'scoopjs'
 import { INK, RED, fillPolygon } from './art'
-import { type Lift, type ResidentWorld, commute, greyed, ruin } from './residents'
+import { BRACE, type Lift, type ResidentWorld, commute, greyed, ruin, shaken } from './residents'
 
 type Ctx = CanvasRenderingContext2D
 
@@ -165,6 +165,7 @@ export function squirrel(world: ResidentWorld, id: string, spec: { x: number; y:
 	let sitting = 30 + Math.floor(Math.random() * 100)
 	let t = Math.floor(Math.random() * 100)
 	let ran = 0
+	const seed = Math.random() * 100
 	const commuter = doing.what === 'commute' ? commute(doing.lift, doing, doing.start, { speed: SCAMPER.trot, rest: SCAMPER.sit }) : null
 	if (commuter) {
 		x = commuter.x
@@ -203,6 +204,9 @@ export function squirrel(world: ResidentWorld, id: string, spec: { x: number; y:
 				facing = commuter.facing
 				ran += SCAMPER.trot
 			}
+		} else if (ruin.quake > BRACE) {
+			// The ground shaking: frozen where it is, holding on
+			target = null
 		} else if (doing.what === 'forage') {
 			// Blip running at it: it's off, the other way
 			const close = Math.abs(pl.x - x) < SCAMPER.scare && Math.abs(pl.y - y) < 30
@@ -252,6 +256,9 @@ export function squirrel(world: ResidentWorld, id: string, spec: { x: number; y:
 		}),
 		onEnterFrame,
 		draw: ({ ctx }) => {
+			// Shaken by the quake: bounced off the ground, or jostled on its trunk
+			const jolt = shaken(t, seed, doing.what !== 'trunk')
+			ctx.translate(jolt.x, -jolt.y)
 			if (still) {
 				place(ctx, still, atNow().x, atNow().y, SQ.feet, facing)
 				return
@@ -524,7 +531,8 @@ export function sloth(world: ResidentWorld, id: string, spec: { x: number; y: nu
 			}
 			return
 		}
-		x += going * DRIFT.speed
+		// Not drifting on while the ground shakes, holding on tight
+		if (ruin.quake <= BRACE) x += going * DRIFT.speed
 		if ((going > 0 && x >= spec.to) || (going < 0 && x <= spec.from)) going = -going
 		// Slow blinks, and slowly turning its face to Blip
 		if (blink > 0) blink--
@@ -548,7 +556,8 @@ export function sloth(world: ResidentWorld, id: string, spec: { x: number; y: nu
 				return
 			}
 			g.clearRect(0, 0, SLOTH.w, SLOTH.h)
-			const sway = Math.sin(t * 0.02) * DRIFT.sway
+			// Swinging on its branch, harder in the quake
+			const sway = Math.sin(t * 0.02) * DRIFT.sway + Math.sin(t * 0.3) * Math.min(4, ruin.quake / 4)
 			const reach = Math.max(0, Math.sin(t * 0.015)) * 3
 			slothFrame(g, sway, reach, Math.round(look), blink > 0)
 			place(ctx, scratch, SLOTH.w / 2, 0, { x: SLOTH.w / 2, y: 0 }, going)

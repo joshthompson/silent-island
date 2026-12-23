@@ -1,0 +1,2 @@
+minimumReleaseAgeExclude:
+  - '@joshthompson/scoopjs@0.8.0'

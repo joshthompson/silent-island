@@ -296,6 +296,8 @@ export function story(world: StoryWorld) {
 		const wave = (from: number, len: number, most: number) => (s >= from && s < from + len ? most * Math.sin((Math.PI * (s - from)) / len) : 0)
 		quake = Math.max(wave(0, 150, 16), wave(WHEN.secondQuake, 190, 26), wave(over + 40, 120, 5))
 		if (quake > 1) world.shake(Math.round(quake))
+		// Everyone in the forest shaken by it too
+		ruin.quake = quake
 		// The music shaken with it, and muffled more and more as the shadow takes it
 		if (s < WHEN.black) music.shaken(Math.max(quake / 22, shadow !== null ? shadow * 0.75 : s >= gone ? 0.75 : 0))
 		// Dark, and silent; down he goes
@@ -533,17 +535,11 @@ export function story(world: StoryWorld) {
 				x = cx + Math.cos(angle) * (reach - bob)
 				y = cy + Math.sin(angle) * (reach - bob)
 			}
-			// Turning round: a flip, and a flash
+			// Turning round: a flip
 			const flip = turned < 16 ? Math.abs(Math.cos((Math.PI * turned) / 16)) : 1
 			const img = arrowImage(angle, size)
 			const w = Math.max(1, Math.round(img.width * flip))
 			ctx.drawImage(img, Math.round(x - w / 2), Math.round(y - img.height / 2), w, img.height)
-			if (turned < 10) {
-				ctx.fillStyle = art.PAPER
-				ctx.globalAlpha = 1 - turned / 10
-				art.drawRing(ctx, Math.round(x) + 0.5, Math.round(y) + 0.5, 8 * size + turned)
-				ctx.globalAlpha = 1
-			}
 		},
 	})
 
